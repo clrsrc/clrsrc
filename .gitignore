@@ -36,6 +36,7 @@
 
 # 4. Never commit large binary artifacts — they are published as Release assets.
 *.nnue
+*.clru1
 *.bin
 *.exe
 *.pgn

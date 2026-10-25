@@ -5,6 +5,94 @@ use std::time::Instant;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
+
+// ---- TM-Stufe A: u-Kopf-Trouble-Extension (docs/spec_clru1_reader.md §6) ----
+// Root-Risk (and_lin ueber CLRU1-LUTs) >= Threshold => soft-Budget * (1+Extend/100).
+// NUR soft — hard bleibt unangetastet (Flag-Schutz: Extension darf nie ins hard laufen).
+// Default AUS bis SPRT-Nachweis; MinPly-Gate neutralisiert die bekannte Startpos-/
+// Eroeffnungs-Leckage der and_lin-Form (bus_nnue #273/#283).
+static URISK_ENABLED: AtomicBool = AtomicBool::new(true); // public default ON (live configuration; inert without a u-head net)
+static URISK_THRESHOLD: AtomicU32 = AtomicU32::new(75); // risk_pct-Perzentil (Produkt-Modus) / u-Sieb-Perzentil (Zweistufen-Modus)
+static URISK_EXTEND: AtomicU32 = AtomicU32::new(50);    // Prozent auf soft
+static URISK_MINPLY: AtomicU32 = AtomicU32::new(16);
+static URISK_LOG: AtomicBool = AtomicBool::new(false);
+// Zweistufen-Trigger (01.08, bus_nnue #297-#299 Cross-Track-Konvergenz: u wirkt nur
+// konditional, nicht als globaler Rankbeitrag -> |v|-Pool zuerst, u nur als Sieb DARIN
+// statt ein weiteres globales Produkt). Default AUS = bestehender Produkt-Pfad unveraendert.
+static URISK_MODE_TWOSTAGE: AtomicBool = AtomicBool::new(false);
+static URISK_VTHRESHOLD: AtomicU32 = AtomicU32::new(93); // rank(|v|)-Pool-Perzentil, nur Zweistufen-Modus
+
+pub fn set_urisk_enabled(v: bool) { URISK_ENABLED.store(v, Ordering::Relaxed); }
+pub fn urisk_enabled() -> bool { URISK_ENABLED.load(Ordering::Relaxed) }
+pub fn set_urisk_threshold(v: u32) { URISK_THRESHOLD.store(v.clamp(50, 99), Ordering::Relaxed); }
+pub fn urisk_threshold() -> u32 { URISK_THRESHOLD.load(Ordering::Relaxed) }
+pub fn set_urisk_extend(v: u32) { URISK_EXTEND.store(v.min(200), Ordering::Relaxed); }
+pub fn urisk_extend() -> u32 { URISK_EXTEND.load(Ordering::Relaxed) }
+pub fn set_urisk_minply(v: u32) { URISK_MINPLY.store(v.min(200), Ordering::Relaxed); }
+pub fn urisk_minply() -> u32 { URISK_MINPLY.load(Ordering::Relaxed) }
+pub fn set_urisk_log(v: bool) { URISK_LOG.store(v, Ordering::Relaxed); }
+pub fn urisk_log() -> bool { URISK_LOG.load(Ordering::Relaxed) }
+pub fn set_urisk_mode_twostage(v: bool) { URISK_MODE_TWOSTAGE.store(v, Ordering::Relaxed); }
+pub fn urisk_mode_twostage() -> bool { URISK_MODE_TWOSTAGE.load(Ordering::Relaxed) }
+pub fn set_urisk_vthreshold(v: u32) { URISK_VTHRESHOLD.store(v.clamp(50, 99), Ordering::Relaxed); }
+pub fn urisk_vthreshold() -> u32 { URISK_VTHRESHOLD.load(Ordering::Relaxed) }
+
+// ---- TM-Trigger 2: Konvertierungs-Floor (docs/spec_tm_conversion_floor.md) ----
+// In gewonnenen Konvertierungsstellungen (v_root >= Threshold, Endspiel, Uhr gesund)
+// feuern alle drei adaptiven Schrumpf-Faktoren gleichzeitig (stability 0.75 x
+// node_tm 0.5 x score 0.5 = bis ~0.19x soft) — die Suche verlaeuft den Gewinn flach
+// bei voller Uhr (P1mW9NKX 4.2s@54s / sH2RtMR5 0.16s@16.7s / PeachFruit 0.025s/Zug,
+// Kaskaden-Fits exakt). Floor clampt das adaptive Produkt auf >=1.0 (forced_factor
+// bleibt ausgenommen: only-move/Zwangszug weiter instant) und boostet soft um
+// ConvExtend%. NUR soft — hard strukturell unangetastet (identisches Flag-Argument
+// wie Stufe A: apply_factors-min-Clamp + SOFT_INFLATION_CAP). Default AUS bis SPRT.
+static CONV_ENABLED: AtomicBool = AtomicBool::new(true); // public default ON (live configuration)
+static CONV_THRESHOLD: AtomicU32 = AtomicU32::new(200);   // cp (Root-NNUE-Eval, stm)
+static CONV_EXTEND: AtomicU32 = AtomicU32::new(50);       // % auf soft (0 = nur Floor)
+static CONV_MAXPIECES: AtomicU32 = AtomicU32::new(16);    // popcount(occupied)-Endspiel-Gate
+static CONV_MINREMAIN: AtomicU32 = AtomicU32::new(5000);  // ms — im Scramble bleibt Legacy
+static CONV_LOG: AtomicBool = AtomicBool::new(false);
+
+pub fn set_conv_enabled(v: bool) { CONV_ENABLED.store(v, Ordering::Relaxed); }
+pub fn conv_enabled() -> bool { CONV_ENABLED.load(Ordering::Relaxed) }
+pub fn set_conv_threshold(v: u32) { CONV_THRESHOLD.store(v.clamp(100, 1000), Ordering::Relaxed); }
+pub fn conv_threshold() -> u32 { CONV_THRESHOLD.load(Ordering::Relaxed) }
+pub fn set_conv_extend(v: u32) { CONV_EXTEND.store(v.min(200), Ordering::Relaxed); }
+pub fn conv_extend() -> u32 { CONV_EXTEND.load(Ordering::Relaxed) }
+pub fn set_conv_maxpieces(v: u32) { CONV_MAXPIECES.store(v.clamp(5, 32), Ordering::Relaxed); }
+pub fn conv_maxpieces() -> u32 { CONV_MAXPIECES.load(Ordering::Relaxed) }
+pub fn set_conv_minremaining(v: u32) { CONV_MINREMAIN.store(v.min(60_000), Ordering::Relaxed); }
+pub fn conv_minremaining() -> u32 { CONV_MINREMAIN.load(Ordering::Relaxed) }
+pub fn set_conv_log(v: bool) { CONV_LOG.store(v, Ordering::Relaxed); }
+pub fn conv_log() -> bool { CONV_LOG.load(Ordering::Relaxed) }
+
+// BotTiming (02.10.2026, Mess-Option, Default 0 = aus): bildet im UCI-Pfad nach, wie der
+// lichess-bot (embedded) die Uhr uebergibt, damit ein SPRT den Live-Pfad messen kann
+// (bot #478: live laeuft Modus B nicht, weil der Bot pro Zug eine feste Zugzeit gibt).
+//   1 = Live-Stand: movetime = min(Restuhr/15 + inc, Restuhr - Overhead), Deadline
+//       movetime - Overhead (engine_wrapper.rs game_clock_time + EmbeddedTiming::compute,
+//       Fixed-Time-Zweig) -> soft = hard = movetime, kein Modus B, keine Faktoren.
+//   2 = Uhr-Zweig des Bots: rohe Uhren, Deadline min(Restuhr - Overhead, Restuhr/15 + inc);
+//       Modus B laeuft mit Overhead 0 wie with_deadline, die Deadline deckelt hard.
+// BotMoveOverhead = config-Key move_overhead des Bots (live 100 ms seit 02.10.2026).
+// BotClockReserve (ms, Default 0 = aus): Flag-Reserve fuer den Uhr-Zweig (nur Modus 2, nur
+//   Partien ohne Inkrement): die Engine bekommt Restuhr - Reserve, die Deadline wird
+//   min(Restuhr - Overhead, (Restuhr - Reserve)/15). Reserve = 15 x Overhead ergibt
+//   denselben Deckel wie der Fixed-Time-Zweig (Restuhr/15 - Overhead), also denselben
+//   Null-Budget-Fixpunkt (500 ms -> 7,5 s). Nebenwirkung: bei ply <= 1 landet die
+//   reduzierte Uhr in GAME_BASE_MS (180+0 mit 7,5 s Reserve zaehlt als Bullet); wirkungslos,
+//   weil BULLET_TA_FLOOR erst unter ~620 ms time_left greift und dort die Deadline deckelt.
+static BOT_TIMING: AtomicU32 = AtomicU32::new(0);
+static BOT_MOVE_OVERHEAD: AtomicU32 = AtomicU32::new(100);
+static BOT_CLOCK_RESERVE: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_bot_timing(v: u32) { BOT_TIMING.store(v.min(2), Ordering::Relaxed); }
+pub fn bot_timing() -> u32 { BOT_TIMING.load(Ordering::Relaxed) }
+pub fn set_bot_move_overhead(v: u32) { BOT_MOVE_OVERHEAD.store(v.min(5000), Ordering::Relaxed); }
+pub fn bot_move_overhead() -> u32 { BOT_MOVE_OVERHEAD.load(Ordering::Relaxed) }
+pub fn set_bot_clock_reserve(v: u32) { BOT_CLOCK_RESERVE.store(v.min(60_000), Ordering::Relaxed); }
+pub fn bot_clock_reserve() -> u32 { BOT_CLOCK_RESERVE.load(Ordering::Relaxed) }
+
 pub static PONDERING: AtomicBool = AtomicBool::new(false);
 /// Whether the GUI has enabled pondering via UCI `setoption name Ponder value <bool>`.
 /// When false: engine ignores `go ponder` commands (treats as normal `go`) and does NOT
@@ -27,13 +115,11 @@ static GAME_BASE_MS: AtomicI64 = AtomicI64::new(0);
 /// bullet spend a healthy fraction of its clock → deeper search. Applied ONLY when the
 /// captured base time classifies the game as bullet. 0.0 = legacy behaviour.
 /// SPRT-tune in [0.35, 0.70]; MUST be confirmed non-regressing at blitz before deploy.
-/// 0.0 here (validated baseline) for the public v1.2.0 cut — the unvalidated A/B value is
-/// NOT shipped publicly. A LIVE bullet A/B at 0.50 runs independently on the VServer bot
-/// (separate embedded binary, since 22.06; self-play-unvalidatable, so only the live run can
-/// decide; data-starved → re-check ~04.07). If that A/B validates, set 0.50 + rebuild + a
-/// follow-up release. Blitz/rapid/bench provably inert via the is_bullet gate either way
-/// (game_base + 40·inc ≤ 179 s); bench unchanged (1527458).
-const BULLET_TA_FLOOR: f64 = 0.0;
+/// ACTIVE 22.06 at 0.50 for a LIVE A/B (maintainer-authorised, self-play-unvalidatable: symmetric
+/// self-play can't see the asymmetric vs-weaker-bot benefit; it showed −8.7±20.8 / 253g, mild-
+/// negative, so only a live bullet run can validate). Blitz/rapid/bench provably inert via the
+/// is_bullet gate (game_base + 40·inc ≤ 179 s); bench unchanged (1527458). Revert = set 0.0 + rebuild.
+const BULLET_TA_FLOOR: f64 = 0.50;
 
 pub fn signal_ponderhit() {
     // End pondering. We deliberately do NOT reset the search clock: the time already spent
@@ -92,34 +178,6 @@ impl TimeControl {
     }
 }
 
-// ---- TM-Trigger 2: Konvertierungs-Floor (docs/spec_tm_conversion_floor.md) ----
-// In gewonnenen Konvertierungsstellungen (v_root >= Threshold, Endspiel, Uhr gesund)
-// feuern alle drei adaptiven Schrumpf-Faktoren gleichzeitig (stability 0.75 x
-// node_tm 0.5 x score 0.5 = bis ~0.19x soft) — die Suche verlaeuft den Gewinn flach
-// bei voller Uhr. Der Floor clampt das adaptive Produkt auf >=1.0 (forced_factor bleibt
-// ausgenommen: only-move/Zwangszug weiter instant) und boostet soft um ConvExtend%.
-// NUR soft — hard strukturell unangetastet (apply_factors-min-Clamp + SOFT_INFLATION_CAP).
-// Default AN (public v1.3.0, SPRT-validiert). Braucht nur ein geladenes NNUE, kein Sidecar.
-static CONV_ENABLED: AtomicBool = AtomicBool::new(true);
-static CONV_THRESHOLD: AtomicU32 = AtomicU32::new(200);   // cp (Root-NNUE-Eval, stm)
-static CONV_EXTEND: AtomicU32 = AtomicU32::new(50);       // % auf soft (0 = nur Floor)
-static CONV_MAXPIECES: AtomicU32 = AtomicU32::new(16);    // popcount(occupied)-Endspiel-Gate
-static CONV_MINREMAIN: AtomicU32 = AtomicU32::new(5000);  // ms — Uhr-Gesundheits-Gate
-static CONV_LOG: AtomicBool = AtomicBool::new(false);
-
-pub fn set_conv_enabled(v: bool) { CONV_ENABLED.store(v, Ordering::Relaxed); }
-pub fn conv_enabled() -> bool { CONV_ENABLED.load(Ordering::Relaxed) }
-pub fn set_conv_threshold(v: u32) { CONV_THRESHOLD.store(v.clamp(100, 1000), Ordering::Relaxed); }
-pub fn conv_threshold() -> u32 { CONV_THRESHOLD.load(Ordering::Relaxed) }
-pub fn set_conv_extend(v: u32) { CONV_EXTEND.store(v.min(200), Ordering::Relaxed); }
-pub fn conv_extend() -> u32 { CONV_EXTEND.load(Ordering::Relaxed) }
-pub fn set_conv_maxpieces(v: u32) { CONV_MAXPIECES.store(v.clamp(5, 32), Ordering::Relaxed); }
-pub fn conv_maxpieces() -> u32 { CONV_MAXPIECES.load(Ordering::Relaxed) }
-pub fn set_conv_minremaining(v: u32) { CONV_MINREMAIN.store(v.min(60_000), Ordering::Relaxed); }
-pub fn conv_minremaining() -> u32 { CONV_MINREMAIN.load(Ordering::Relaxed) }
-pub fn set_conv_log(v: bool) { CONV_LOG.store(v, Ordering::Relaxed); }
-pub fn conv_log() -> bool { CONV_LOG.load(Ordering::Relaxed) }
-
 pub struct TimeManager {
     start: Instant,
     base_soft_limit_ms: i64,  // original soft limit (before factor scaling)
@@ -137,6 +195,7 @@ pub struct TimeManager {
     score_factor: f64,      // Stash 2^(-Δscore/100), per-iter (NOT accumulated)
     node_tm_factor: f64,    // node-based factor (existing)
     forced_factor: f64,     // Patch B Phase 2: 1 legal=0.01, strong-forced=0.39, weak-forced=0.63, else 1.0
+    urisk_factor: f64,      // TM-Stufe A: 1.0 oder 1+Extend/100, einmal je Suche an der Root gesetzt
     conv_active: bool,      // TM-Trigger 2: Konvertierungs-Floor scharf (einmal je Suche, Root)
     remaining_ms: i64,      // eigene Uhr bei build() — fuer das ConvMinRemaining-Gate
     max_deadline: Option<Instant>, // C2 (embedded): absolute wall-clock ceiling from the bot.
@@ -159,6 +218,42 @@ impl TimeManager {
         Self::build(tc, is_white, game_ply, 0.0, Some(max_deadline))
     }
 
+    /// UCI path with the optional BotTiming emulation (see BOT_TIMING). Mode 0, fixed
+    /// depth/movetime/infinite and clock-less `go` fall through to `new()` unchanged.
+    pub fn for_uci(tc: &TimeControl, is_white: bool, game_ply: u32) -> Self {
+        let mode = bot_timing();
+        let rem = if is_white { tc.wtime } else { tc.btime };
+        if mode == 0 || tc.infinite || tc.depth > 0 || tc.movetime > 0 || rem <= 0 {
+            return Self::new(tc, is_white, game_ply);
+        }
+        let inc = (if is_white { tc.winc } else { tc.binc }).max(0);
+        let ovh = bot_move_overhead() as i64;
+        let cap = rem / 15 + inc;
+        let ms = |v: i64| std::time::Duration::from_millis(v.max(1) as u64);
+        let now = Instant::now();
+        if mode == 1 {
+            let mt = cap.min(rem - ovh).max(1);
+            let mtc = TimeControl {
+                wtime: tc.wtime, btime: tc.btime, winc: tc.winc, binc: tc.binc,
+                movestogo: tc.movestogo, movetime: mt, depth: 0, infinite: false,
+                nodes: tc.nodes, soft_nodes: tc.soft_nodes,
+            };
+            Self::build(&mtc, is_white, game_ply, 0.0, Some(now + ms(mt - ovh)))
+        } else {
+            // Reserve nur ohne Inkrement; res = 0 laesst Uhr und Deadline unveraendert.
+            let res = if inc == 0 { bot_clock_reserve() as i64 } else { 0 };
+            let eff = (rem - res).max(1);
+            let rtc = TimeControl {
+                wtime: if is_white { eff } else { tc.wtime },
+                btime: if is_white { tc.btime } else { eff },
+                winc: tc.winc, binc: tc.binc,
+                movestogo: tc.movestogo, movetime: 0, depth: 0, infinite: false,
+                nodes: tc.nodes, soft_nodes: tc.soft_nodes,
+            };
+            Self::build(&rtc, is_white, game_ply, 0.0, Some(now + ms((rem - ovh).min(eff / 15 + inc))))
+        }
+    }
+
     fn build(tc: &TimeControl, is_white: bool, game_ply: u32, move_overhead_in: f64, max_deadline: Option<Instant>) -> Self {
         let mut tm = TimeManager {
             start: Instant::now(),
@@ -177,6 +272,7 @@ impl TimeManager {
             score_factor: 1.0,
             node_tm_factor: 1.0,
             forced_factor: 1.0,
+            urisk_factor: 1.0,
             conv_active: false,
             remaining_ms: 0,
             max_deadline,
@@ -363,9 +459,14 @@ impl TimeManager {
         self.elapsed_ms() >= self.hard_limit_ms
     }
 
-    /// Apply combined stability × score × node × forced factor to soft/hard limits.
-    /// hard can only SHRINK from base (preserves patch-A-v2 cap as upper bound).
-    /// soft is recomputed from base × total, then clamped to hard.
+    /// TM-Stufe A: Root-Risk-Extension setzen (einmal je Suche, vor der ersten Iteration).
+    /// Wirkt via apply_factors nur aufs SOFT-Budget — hard kann in apply_factors nie ueber
+    /// base wachsen (min-Clamp), die Extension laeuft also strukturell nie ins hard.
+    pub fn set_urisk_factor(&mut self, f: f64) {
+        self.urisk_factor = f.max(1.0);
+        self.apply_factors();
+    }
+
     /// TM-Trigger 2: Konvertierungs-Floor scharf schalten (einmal je Suche an der Root,
     /// Eval-/Steine-Gates prueft der Aufrufer in search()). Das Uhr-Gesundheits-Gate
     /// (ConvMinRemaining) liegt hier, weil nur der TimeManager die eigene Uhr kennt.
@@ -379,6 +480,9 @@ impl TimeManager {
         true
     }
 
+    /// Apply combined stability × score × node × forced factor to soft/hard limits.
+    /// hard can only SHRINK from base (preserves patch-A-v2 cap as upper bound).
+    /// soft is recomputed from base × total, then clamped to hard.
     fn apply_factors(&mut self) {
         if self.infinite || self.base_hard_limit_ms == i64::MAX { return; }
         // TM-Trigger 2 (Konvertierungs-Floor): die drei ADAPTIVEN Faktoren duerfen in
@@ -391,7 +495,7 @@ impl TimeManager {
         } else {
             adaptive
         };
-        let total = adaptive * self.forced_factor;
+        let total = adaptive * self.forced_factor * self.urisk_factor;
         let scaled_hard = (self.base_hard_limit_ms as f64 * total) as i64;
         self.hard_limit_ms = scaled_hard.min(self.base_hard_limit_ms).max(1);
         // Cap how far the SOFT limit (the "start a new iteration" gate) may inflate above its

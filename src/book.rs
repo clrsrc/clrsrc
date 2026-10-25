@@ -661,27 +661,120 @@ impl ExpBook {
     /// variety >0: uniform-random over the tolerance+WDL+popularity pool, seeded by `rng`
     /// (count-weighting is too peaked here — one mainline dominates — so uniform gives genuine
     /// opening spread, bounded in quality by the score cutoff, WDL filter, and count floor).
-    pub fn probe_best(&self, pos: &mut Position, variety: u8, rng: u64) -> Option<Move> {
+    /// `band`: Rating-Band-Repertoire (BAND_WEAKER/EQUAL/STRONGER, s. `REPERTOIRE`).
+    pub fn probe_best(&self, pos: &mut Position, variety: u8, rng: u64, band: i8) -> Option<Move> {
         let entries = self.probe(pos);
         if entries.is_empty() {
             return None;
         }
         let eff_variety = variety;
+        // Oracle-Modus (22.10.2026, Berlin-"immer Rio"-Befund): tragen >= 2 Eintraege am Knoten ein
+        // SF-Orakel-Urteil (tools/book_oracle_rescore.py: SF17.1, feste Tiefe, searchmoves, cp aus Sicht
+        // des Ziehenden = Buch-Konvention), wird NUR auf dieser Skala verglichen. Grund: der `score`-
+        // Spiegel mischt Engines und Tiefen (eigener Harvest-clrsrc_score d22-33 auf ~+100-Skala vs
+        // Fremd-jug d4-8 um 0). Der Anker auf dem tiefsten Eintrag ist damit immer der selbst gespielte
+        // Zug, der Cutoff wirft alle Geschwister raus, und der geschwister-relative WDL-Test unten liest
+        // unsere eigenen Siege (92 % vs <2700) als Qualitaetsbeleg gegen die neutralen Basis-W/L der
+        // Alternativen. Beides ist ein Lock-in: 960 live erreichte Knoten mit Ein-Zug-Pool (1.d4 -> nur
+        // e6 = SF-schlechtester der drei Hauptzuege -45 vs Nf6 -22, 2...d6-Sizilianer -> nur 3.Nc3 statt
+        // 3.d4, 1.e4 d5 -> 2.Nc3 bei SF -34 vs 2.exd5 +66, Berlin -> nur 4.O-O/5.Re1 statt 4.d3).
+        // Toleranz auf SF-Skala 10/20 cp (Variety 1/2; die clrsrc-Skala ist ~2x gestreckt, dort 15/30).
+        // Kalibriert 22.10 an 60 Top-Knoten: 15 cp wuerfe reichweiten-gewichtet 11.168 bisherige Pool-Zuege
+        // raus (u.a. 1...e6/1...c6 gegen 1.e4 bei -17/-18 vs 1...e5), 20 cp nur 698 bei 4,1 cp mittlerem
+        // SF-Abstand des Pools zum Besten; 25 cp bringt nichts mehr (435).
+        // WDL: nur der absolute Floor (D). Eintraege ohne Orakel-Urteil (frisch geharvestete Geschwister
+        // bis zum naechsten Scan) stehen am Orakel-Knoten nicht im Pool. Knoten ohne Orakel: unveraendert.
+        const ORACLE_TOL_V1: i16 = 10;
+        const ORACLE_TOL_V2: i16 = 20;
+        let wdl_floor = |e: &ExpEntry| {
+            let (w, l) = (e.wdl_w as i32, e.wdl_l as i32);
+            (w == 0 && l >= WDL_FLOOR_ZERO_SAMPLE) || (w + l >= WDL_FLOOR_RATE_SAMPLE && w * 10 <= w + l)
+        };
+        let oracle: Vec<&ExpEntry> = entries
+            .iter()
+            .filter(|e| e.source & EXP_SOURCE_STOCKFISH != 0 && e.sf_score != EXP_SCORE_NONE)
+            .collect();
+        if oracle.len() >= 2 {
+            // Anker = bester NICHT gefloorter Orakel-Zug (23.10.2026): ein gefloorter SF-Bestzug
+            // (0W/8L) darf die Toleranz nicht an sich binden, sonst faellt ein gesunder Zug knapp
+            // darunter aus dem Pool und der Knoten liefert None statt Buch.
+            let alive: Vec<&ExpEntry> = oracle.iter().copied().filter(|e| !wdl_floor(e)).collect();
+            if alive.is_empty() {
+                return None; // alle Orakel-Zuege unter dem WDL-Floor -> die Suche entscheidet
+            }
+            // Rating-Band-Repertoire VOR dem Toleranz-Anker (24.10.2026): das Band waehlt unter den
+            // WDL-gesunden Orakel-Zuegen, der Anker liegt dann auf dem besten erlaubten Zug -- sonst
+            // faellt z.B. 1...c6 (-41) gegen den globalen Anker e5 (-23) bei Variety 0/1 wieder raus.
+            let alive = band_filter(pos, alive, band);
+            let best_sf = alive.iter().map(|e| e.sf_score).max().unwrap();
+            let tol: i16 = match eff_variety {
+                1 => ORACLE_TOL_V1,
+                2 => ORACLE_TOL_V2,
+                _ => 0,
+            };
+            let pool: Vec<&ExpEntry> = alive
+                .iter()
+                .copied()
+                .filter(|e| e.sf_score >= best_sf.saturating_sub(tol))
+                .collect();
+            if eff_variety == 0 {
+                let best = pool
+                    .iter()
+                    .max_by(|a, b| a.sf_score.cmp(&b.sf_score).then(a.count.cmp(&b.count)))
+                    .unwrap();
+                return decode_poly_move(pos, best.packed_move);
+            }
+            // Kein Popularity-Gate (23.10.2026): jeder Pool-Zug ist SF-vermessen, das Gate (count >=
+            // max/20) war fuer score=0-Polyglot-Junk im Legacy-Pfad gedacht. Hier warf es SF-gleich-
+            // wertige, selten gespielte Zuege raus (Startstellung: 1.Nf3 1.746x vs 1.e4 44.289x,
+            // Floor 2.214 -> Nf3 nie; tol 20: 136 Knoten/199 Zuege) -- genau die Zuege, die der
+            // Orakel-Modus gegen den Ein-Zug-Lock-in freigeben soll.
+            return Self::pick_from_pool(pos, &pool, rng, false);
+        }
         // has_eval hier hochgezogen (wird sonst erst im WDL-Filter definiert): ein Eintrag traegt
         // ein echtes Engine-Urteil nur via jug/sf/nnue oder clrsrc_score (gueltig nur bei ENGINE-Bit).
+        // depth > 0 ist Pflicht (21.10.2026): 1.725 Harvest-Eintraege (src=0x28, clrsrc_score=0, depth=0 --
+        // Buch-Replay-Harvest alter Bot-Staende / Selfplay-Seeds ohne Suche) trugen formal ein "Urteil" und
+        // standen an 232 Misch-Knoten gleichberechtigt neben echt bewerteten Geschwistern im Zufallspool;
+        // ueber den Popularity-Floor (count/20) verdraengten sie mit ihrem Count die bewerteten Zuege sogar
+        // (1...Nc6 statt O-O 2.197x, 6.e3/6.Nc3 statt 6.Bg2 im Katalanisch-Bb4+-Knoten, yk9LqTLz/1ewqkQXJ).
+        // SF17.1 d24 an den 21 erreichbaren Top-Knoten: Pseudo-Zuege im Mittel -27 cp vs SF-best, echt
+        // bewertete -4 cp. depth ist das Maximum der Per-Source-Tiefen (0 = keine Score-Quelle), ein Score
+        // ohne Tiefe ist kein Suchurteil. Reine Harvest-Knoten (alle depth=0) verhalten sich unveraendert.
         let has_eval = |e: &ExpEntry| {
-            e.jug_score != EXP_SCORE_NONE
-                || e.sf_score != EXP_SCORE_NONE
-                || e.nnue_eval != EXP_SCORE_NONE
-                || (e.source & EXP_SOURCE_ENGINE != 0 && e.clrsrc_score != EXP_SCORE_NONE)
+            e.depth > 0
+                && (e.jug_score != EXP_SCORE_NONE
+                    || e.sf_score != EXP_SCORE_NONE
+                    || e.nnue_eval != EXP_SCORE_NONE
+                    || (e.source & EXP_SOURCE_ENGINE != 0 && e.clrsrc_score != EXP_SCORE_NONE))
         };
         // Pool-Tiering: gibt es evaluierte Eintraege am Knoten, ankert der Cutoff auf den besten
         // EVALUIERTEN Score und der Pool ist auf evaluierte Eintraege beschraenkt. Un-evaluierte
         // score=0-Harvest-Zuege ankern den Cutoff nicht mehr auf 0 und verwaessern den Pool nicht.
         // Nur im reinen Harvest-Knoten (kein Eval) -> alle Eintraege (erhaelt Buchtiefe/Time-Banking).
         let any_eval = entries.iter().any(|e| has_eval(e));
+        // Die Scores an einem Knoten stammen aus sehr unterschiedlichen Suchtiefen (am
+        // 1.e4-Schwarz-Knoten: 4..23). Eine tiefere Suche liefert fuer die ziehende Seite den
+        // ehrlicheren, also negativeren Wert. Ein Anker auf max(score) belohnt darum systematisch
+        // FLACHE und gar nicht bewertete (score=0, der Mirror-Default aus merge_entries) Eintraege
+        // und preist die tief durchgerechneten Hauptzuege aus dem Pool.
+        // Messung 18.07 am 1.e4-Schwarz-Knoten (SF17.1-vnni512 d28, Schwarz-Sicht vs Book-score):
+        //   e5 -22 @score -90/d23 | c5 -32 @score -107/d22 | Nc6 -42 @score 0/d5 | c6 -47 @-99/d6
+        //   e6 -53 @-33/d6 | g6 -54 @-93/d4 | d6 -62 @0/d5 | d5 -64 @0/d5 | Nf6 -66 @0/d5
+        // Der Book-score ist dort gegenlaeufig zur Wahrheit: die beiden BESTEN Zuege tragen die
+        // negativsten Scores (weil am tiefsten gesucht), der SCHLECHTESTE (Nf6/Aljechin) stellt mit
+        // score=0 den Anker. Folge live (bot #329/#330, 17.07): 37/37 Schwarz-vs-1.e4-Partien kamen
+        // aus dem score=0-Set, 0/37 aus dem Hauptrepertoire — e6 verfehlte den Variety-2-Cutoff
+        // (-30) mit -33 um 3cp. Darum: auf der groessten vorhandenen Eval-Tiefe ankern, also
+        // Gleiches mit Gleichem vergleichen.
         let best_score = if any_eval {
-            entries.iter().filter(|e| has_eval(e)).map(|e| e.score).max().unwrap()
+            let max_depth = entries.iter().filter(|e| has_eval(e)).map(|e| e.depth).max().unwrap();
+            entries
+                .iter()
+                .filter(|e| has_eval(e) && e.depth == max_depth)
+                .map(|e| e.score)
+                .max()
+                .unwrap()
         } else {
             entries.iter().map(|e| e.score).max().unwrap()
         };
@@ -704,6 +797,15 @@ impl ExpBook {
         //      from the random pool even at a single loss — neither eval nor record can vouch for it.
         const WDL_MIN_SAMPLE: i32 = 6;   // below this a move is "unproven"
         const WDL_BAR_SAMPLE: i32 = 20;  // only well-sampled siblings set the comparison bar
+        // (D) Absoluter Floor, gilt auch fuer EVALUIERTE Eintraege und ohne Geschwister-Vergleich:
+        //     ein Zug, der bei >=6 entschiedenen Partien nie gewonnen hat, oder bei >=10 hoechstens
+        //     10 % Siege hat, wird nicht mehr aus dem Buch gespielt -- die Suche entscheidet.
+        //     Anlass LKWgX6pS (bot #461/#463, 30.09.2026): Caro-Kann-Tal-Linie 6.Ne2..16.h5, eigener
+        //     Suchzug vom 07.06. wurde per Harvest zum Einzeleintrag (src=0x28, clrsrc_score gueltig)
+        //     und 3,5 Monate identisch nachgespielt, 10.f3 live 0W/17L/1D. Der relative Test unten
+        //     greift dort nie, weil kein Geschwister mit >=20 Partien eine Vergleichsquote setzt.
+        const WDL_FLOOR_ZERO_SAMPLE: i32 = 6;   // 0 Siege bei >= so vielen Niederlagen -> raus
+        const WDL_FLOOR_RATE_SAMPLE: i32 = 10;  // ab so vielen entschiedenen Partien gilt die 10-%-Grenze
         // `has_eval` ist oben (Pool-Tiering) definiert.
         let win_rate = |e: &ExpEntry| {
             let t = e.wdl_w as i32 + e.wdl_l as i32;
@@ -720,6 +822,11 @@ impl ExpBook {
             .filter(|e| {
                 let (w, l) = (e.wdl_w as i32, e.wdl_l as i32);
                 let total = w + l;
+                if (w == 0 && l >= WDL_FLOOR_ZERO_SAMPLE)
+                    || (total >= WDL_FLOOR_RATE_SAMPLE && w * 10 <= total)
+                {
+                    return false; // (D) absoluter Floor
+                }
                 if has_eval(e) {
                     // The score cutoff already vouched for this move; only drop it if a
                     // well-sampled record proves it clearly worse than the best sibling.
@@ -746,7 +853,7 @@ impl ExpBook {
         if wdl_ok.is_empty() {
             return None;
         }
-        let pool = wdl_ok;
+        let pool = band_filter(pos, wdl_ok, band);
 
         if eff_variety == 0 {
             // Deterministic best.
@@ -762,13 +869,19 @@ impl ExpBook {
             return decode_poly_move(pos, best.packed_move);
         }
 
-        // Popularity gate: polyglot-sourced entries carry score=0 (no real eval), so the score
-        // cutoff alone lets offbeat junk (e.g. 1.g4) into the pool. Drop moves whose visit count
-        // is below max_count/20 — keeps actually-played mainlines, removes sidelines.
+        Self::pick_from_pool(pos, &pool, rng, true)
+    }
+
+    /// Variety > 0: optionales Popularity-Gate + seed-gemischter Zufallszug aus dem qualifizierten
+    /// Pool (gemeinsamer Schluss von Orakel- und Legacy-Pfad in `probe_best`).
+    fn pick_from_pool(pos: &mut Position, pool: &[&ExpEntry], rng: u64, popularity_gate: bool) -> Option<Move> {
+        // Popularity gate (nur Legacy-Pfad): polyglot-sourced entries carry score=0 (no real eval),
+        // so the score cutoff alone lets offbeat junk (e.g. 1.g4) into the pool. Drop moves whose
+        // visit count is below max_count/20 — keeps actually-played mainlines, removes sidelines.
         let max_count = pool.iter().map(|e| e.count).max().unwrap_or(0);
-        let floor = max_count / 20;
+        let floor = if popularity_gate { max_count / 20 } else { 0 };
         let quality: Vec<&ExpEntry> = pool.iter().copied().filter(|e| e.count >= floor).collect();
-        let final_pool = if quality.is_empty() { pool } else { quality };
+        let final_pool: Vec<&ExpEntry> = if quality.is_empty() { pool.to_vec() } else { quality };
 
         // Mix the seed (splitmix64 finalizer): Windows clock granularity leaves the low bits of a
         // time-based seed near-constant, which would bias `rng % len` for small pools.
@@ -781,6 +894,74 @@ impl ExpBook {
         let idx = (z % final_pool.len() as u64) as usize;
         decode_poly_move(pos, final_pool[idx].packed_move)
     }
+}
+
+/// Rating-Band-Repertoire (24.10.2026, Remis-Audit ueber 5.131 Lichess-Partien seit 01.09, Baseline je
+/// Tempo x Rating-Differenz x Farbe; Werkzeuge/Ausgaben in _arch_exp/draw_audit_20261024/). Gegen >= 100
+/// Punkte schwaechere Gegner holen wir 94-95 % egal welche Eroeffnung; gegen >= 100 staerkere entscheidet
+/// die Zugwahl: Schwarz nach 1.e4 e5 25,8 % Score vs c5 15,2 / e6 15,0 / c6 14,4 (n=429), Berlin 3...Nf6
+/// 30,7 % vs 3...a6 17,4 (n=87); Weiss 1.e4 45,9 % vs 1.d4 39,4 (n=688). Gegen schwaechere: 1...c6 93,2 /
+/// c5 91,6 / e5 89,9 / e6 87,8 (n=771), 3...a6 +1,8 vs Nf6 -5,5. 1...e6 liegt in JEDEM Band unter der
+/// Erwartung (-4,0, n=344) und fliegt bandunabhaengig aus dem Root-Pool (maintainer GO 24.10, proposals 1+2).
+/// Der Bot setzt das Band je Partie aus d = Gegner-Rating - eigenes: d >= +100 -> BAND_STRONGER,
+/// d <= -100 -> BAND_WEAKER, sonst BAND_EQUAL (UCI `OppBand` -1/0/1, EmbeddedConfig `opp_band`).
+/// Wirkung: Schnitt des probe_best-Pools mit der Erlaubt-Liste am Knoten; leerer Schnitt (Erlaubtes nicht
+/// im Pool) = kein Eingriff. Der SF-Toleranz-Pool bleibt die Qualitaetsgrenze, das Band waehlt nur darin.
+pub const BAND_WEAKER: i8 = -1;
+pub const BAND_EQUAL: i8 = 0;
+pub const BAND_STRONGER: i8 = 1;
+
+/// (Polyglot-Key der Stellung vor unserem Zug, Band, erlaubte Zuege als UCI).
+const REPERTOIRE: &[(u64, i8, &[&str])] = &[
+    // Startstellung, Weiss: vs staerker nur 1.e4 (19-283-48 statt 20-223-91 mit 1.d4).
+    (0x463b96181691fc9c, BAND_STRONGER, &["e2e4"]),
+    // 1.e4, Schwarz: vs staerker nur 1...e5; gleichstark e5/c5/c6 (kein e6); vs schwaecher c6/c5.
+    (0x823c9b50fd114196, BAND_STRONGER, &["e7e5"]),
+    (0x823c9b50fd114196, BAND_EQUAL, &["e7e5", "c7c5", "c7c6"]),
+    (0x823c9b50fd114196, BAND_WEAKER, &["c7c6", "c7c5"]),
+    // 1.e4 e5 2.Nf3 Nc6 3.Bb5, Schwarz: vs staerker Berlin 3...Nf6, vs schwaecher 3...a6, gleichstark beide.
+    (0x4b1376a17217ee1d, BAND_STRONGER, &["g8f6"]),
+    (0x4b1376a17217ee1d, BAND_WEAKER, &["a7a6"]),
+];
+
+/// Erlaubt-Liste fuer (Stellung, Band) oder None (kein Repertoire-Eintrag).
+pub fn repertoire_allowed(key: u64, band: i8) -> Option<&'static [&'static str]> {
+    REPERTOIRE.iter().find(|(k, b, _)| *k == key && *b == band).map(|(_, _, m)| *m)
+}
+
+/// Pool-Schnitt mit dem Band-Repertoire; leerer Schnitt -> Pool unveraendert.
+fn band_filter<'a>(pos: &mut Position, pool: Vec<&'a ExpEntry>, band: i8) -> Vec<&'a ExpEntry> {
+    let allowed = match repertoire_allowed(polyglot_hash(pos), band) {
+        Some(a) => a,
+        None => return pool,
+    };
+    let mut kept: Vec<&'a ExpEntry> = Vec::new();
+    for e in &pool {
+        if let Some(m) = decode_poly_move(pos, e.packed_move) {
+            if allowed.contains(&m.to_uci().as_str()) {
+                kept.push(e);
+            }
+        }
+    }
+    if kept.is_empty() { pool } else { kept }
+}
+
+/// Buch-Wiederholungs-Guard, Teil 1 (21.10.2026, bot #506 (3), y4zUAdEy): steht die aktuelle Stellung
+/// schon einmal in der Partiehistorie (`hash_history` enthaelt die aktuelle Stellung als letztes Element),
+/// sind wir in einem Wiederholungszyklus -- das Buch kennt die Historie nicht und wuerde denselben Zug
+/// nachspielen (7.Ne5 Ra7 8.Bc6+ Bd7 9.Bg2 Bc8 10.Bc6+ ... = 3-fach komplett aus dem Buch, Contempt
+/// wirkt nur in der Suche). Dann entscheidet die Suche.
+pub fn position_seen_before(pos: &Position, hash_history: &[u64]) -> bool {
+    hash_history.iter().filter(|&&h| h == pos.hash).count() >= 2
+}
+
+/// Buch-Wiederholungs-Guard, Teil 2: fuehrt der Buchzug in eine Stellung, die schon in der Historie
+/// steht, wird er nicht gespielt (die Suche bewertet die Wiederholung mit Contempt/Remiswert).
+pub fn move_repeats_position(pos: &mut Position, mv: Move, hash_history: &[u64]) -> bool {
+    let undo = pos.make_move(mv);
+    let h = pos.hash;
+    pos.unmake_move(mv, undo);
+    hash_history.contains(&h)
 }
 
 /// Merge a flat list of entries (main + overlay concatenated) per the JBK2 multi-source policy
@@ -840,7 +1021,12 @@ pub fn merge_entries(entries: &[ExpEntry], clrsrc_first: bool) -> Vec<ExpEntry> 
             acc.e.sf_score = src.sf_score;
             acc.sf_depth = d;
         }
-        if src.source & EXP_SOURCE_ENGINE != 0 && src.clrsrc_score != EXP_SCORE_NONE && d >= acc.clrsrc_depth {
+        // clrsrc_score nur mit eigener Suchtiefe (23.10.2026): Harvest-Replay-Eintraege (src 0x28,
+        // clrsrc_score=0, depth=0) trugen sonst beim Merge mit einem jug-Eintrag derselben (key,pm)
+        // dessen Tiefe weiter (depth = max der Quellen) und der clrsrc-Mirror setzte score=0 --
+        // has_eval (depth>0) hielt den Pseudo-Null fuer ein Urteil (Base 53035bcb: 11.571 Eintraege
+        // d4-8, 980 Knoten mit Pseudo-0 als Anker). Bestand: tools/book_repair_replay_scores.py.
+        if src.source & EXP_SOURCE_ENGINE != 0 && src.clrsrc_score != EXP_SCORE_NONE && d > 0 && d >= acc.clrsrc_depth {
             acc.e.clrsrc_score = src.clrsrc_score;
             acc.clrsrc_depth = d;
         }
@@ -991,9 +1177,10 @@ mod tests {
     #[test]
     fn encode_decode_roundtrip() {
         // Lookup tables are normally initialized in main(); do it here for the unit test.
-        crate::zobrist::init();
-        crate::magic::init();
-        crate::attacks::init();
+        // MUST go through the `Once` in init_tables(): calling the three init()s directly
+        // races with any other test initialising concurrently (magic::init reallocates the
+        // static ATTACK_TABLE Vec -> STATUS_ACCESS_VIOLATION, seen 03.09 with perft::tests).
+        crate::init_tables();
         // startpos, both-side castling, and positions with promotions available.
         let fens = [
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -1114,6 +1301,374 @@ mod tests {
         assert_eq!(book.entry(0).source, EXP_SOURCE_ENGINE);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn book_repetition_guard_helpers() {
+        crate::init_tables();
+        let mut pos = Position::startpos();
+        let mut hist = vec![pos.hash];
+        for u in ["g1f3", "g8f6", "b1c3", "f6g8"] {
+            let mv = pos.parse_uci_move(u).unwrap();
+            pos.make_move(mv);
+            hist.push(pos.hash);
+        }
+        // Stellung nach 1.Nf3 Nf6 2.Nc3 Ng8: erstes Vorkommen -> Teil 1 greift nicht.
+        assert!(!position_seen_before(&pos, &hist));
+        // 3.Nb1 fuehrt in die Stellung nach 1.Nf3 (Schwarz am Zug) = schon in der Historie -> Teil 2 greift.
+        let nb1 = pos.parse_uci_move("c3b1").unwrap();
+        assert!(move_repeats_position(&mut pos, nb1, &hist));
+        // 3.Ng1 fuehrt in eine neue Stellung (Ng1 + Nc3 + Ng8) -> kein Guard.
+        let ng1 = pos.parse_uci_move("f3g1").unwrap();
+        assert!(!move_repeats_position(&mut pos, ng1, &hist));
+        // make/unmake sauber: Hash unveraendert.
+        assert_eq!(pos.hash, *hist.last().unwrap());
+        // Zyklus geschlossen: 3.Nb1 Nf6 -> Stellung nach 1.Nf3 Nf6 zum 2. Mal -> Teil 1 greift.
+        pos.make_move(nb1); hist.push(pos.hash);
+        let nf6 = pos.parse_uci_move("g8f6").unwrap();
+        pos.make_move(nf6); hist.push(pos.hash);
+        assert!(position_seen_before(&pos, &hist));
+    }
+
+    #[test]
+    fn probe_best_pseudo_eval_depth0_excluded() {
+        // Pool-Tiering (21.10.2026): ein Harvest-Eintrag mit clrsrc_score=0 bei depth=0 ist KEIN Urteil.
+        // Steht er neben einem echt bewerteten Geschwister (depth>0), darf er nicht im Pool landen --
+        // auch nicht ueber seinen Count (Popularity-Floor). Reiner Harvest-Knoten bleibt spielbar.
+        crate::init_tables();
+        let dir = std::env::temp_dir();
+        let mut pos = Position::startpos();
+        let key = polyglot_hash(&pos);
+        let mk = |pm: u16, depth: i16, count: u16, w: u16, l: u16, cl: i16| ExpEntry {
+            key, packed_move: pm, score: if cl == EXP_SCORE_NONE { 0 } else { cl }, depth, count,
+            source: 0x28, flags: 1, wdl_w: w, wdl_l: l,
+            nnue_eval: EXP_SCORE_NONE, jug_score: EXP_SCORE_NONE, sf_score: EXP_SCORE_NONE,
+            clrsrc_score: cl,
+        };
+        let run = |tag: &str, entries: &[ExpEntry], pos: &mut Position, seed: u64| -> Option<Move> {
+            let path = dir.join(format!("clrsrc_test_pseudo_{}_{}.book", tag, seed));
+            let mut buf = Vec::new();
+            buf.extend_from_slice(JBK2_MAGIC);
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            let mut sorted: Vec<ExpEntry> = entries.to_vec();
+            sorted.sort_by_key(|e| (e.key, e.packed_move));
+            for e in &sorted {
+                buf.extend_from_slice(&e.to_bytes());
+            }
+            std::fs::write(&path, &buf).unwrap();
+            let book = ExpBook::load(path.to_str().unwrap()).expect("book loads");
+            let mv = book.probe_best(pos, 2, seed, BAND_EQUAL);
+            let _ = std::fs::remove_file(&path);
+            mv
+        };
+        let e2e4 = 0x031c;
+        let d2d4 = 0x02db;
+        // Misch-Knoten: d2d4 echt bewertet (d6, n=13), e2e4 Pseudo (d0, cl=0, n=2197, verdraengt per Count).
+        let mixed = [mk(d2d4, 6, 13, 5, 4, -19), mk(e2e4, 0, 2197, 736, 803, 0)];
+        for seed in 0..32u64 {
+            let mv = run("mixed", &mixed, &mut pos, seed).expect("Pool nicht leer");
+            assert_eq!(encode_poly_move(mv), d2d4, "seed {}: Pseudo-Eval-Zug darf nicht gespielt werden", seed);
+        }
+        // Reiner Harvest-Knoten (beide depth=0): unveraendert spielbar, beide im Pool.
+        let pure = [mk(d2d4, 0, 50, 20, 20, 0), mk(e2e4, 0, 60, 25, 25, 0)];
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..32u64 {
+            let mv = run("pure", &pure, &mut pos, seed).expect("Harvest-Knoten bleibt spielbar");
+            seen.insert(encode_poly_move(mv));
+        }
+        assert_eq!(seen.len(), 2, "reiner Harvest-Knoten: beide Zuege im Pool");
+    }
+
+    /// Gemeinsamer Mini-Buch-Builder fuer die Orakel-Tests: Eintraege -> sortierte JBK2-Datei -> probe_best.
+    fn probe_tmp_book(tag: &str, entries: &[ExpEntry], pos: &mut Position, variety: u8, seed: u64) -> Option<Move> {
+        probe_tmp_book_band(tag, entries, pos, variety, seed, BAND_EQUAL)
+    }
+
+    fn probe_tmp_book_band(tag: &str, entries: &[ExpEntry], pos: &mut Position, variety: u8, seed: u64, band: i8) -> Option<Move> {
+        let path = std::env::temp_dir().join(format!("clrsrc_test_{}_{}_{}.book", tag, variety, seed));
+        let mut buf = Vec::new();
+        buf.extend_from_slice(JBK2_MAGIC);
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        let mut sorted: Vec<ExpEntry> = entries.to_vec();
+        sorted.sort_by_key(|e| (e.key, e.packed_move));
+        for e in &sorted {
+            buf.extend_from_slice(&e.to_bytes());
+        }
+        std::fs::write(&path, &buf).unwrap();
+        let book = ExpBook::load(path.to_str().unwrap()).expect("book loads");
+        let mv = book.probe_best(pos, variety, seed, band);
+        let _ = std::fs::remove_file(&path);
+        mv
+    }
+
+    #[test]
+    fn probe_best_band_repertoire() {
+        // Rating-Band-Repertoire (24.10.2026): Knoten nach 1.e4, Schwarz am Zug, vier Orakel-Zuege im
+        // 20-cp-Pool (e5 -23, c5 -29, e6 -40, c6 -41). EQUAL: e6 faellt raus; STRONGER: nur e5; WEAKER: c6/c5.
+        crate::init_tables();
+        let mut pos = Position::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1").unwrap();
+        let key = polyglot_hash(&pos);
+        assert_eq!(key, 0x823c9b50fd114196, "Polyglot-Key nach 1.e4 (python-chess) muss zur Tabelle passen");
+        assert_eq!(polyglot_hash(&Position::startpos()), 0x463b96181691fc9c);
+        let berlin = Position::from_fen("r1bqkbnr/pppp1ppp/2n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3").unwrap();
+        assert_eq!(polyglot_hash(&berlin), 0x4b1376a17217ee1d);
+        let (e7e5, c7c5, c7c6, e7e6) = (0x0d24u16, 0x0ca2u16, 0x0caau16, 0x0d2cu16);
+        let mk = |pm: u16, sf: i16| ExpEntry {
+            key, packed_move: pm, score: 0, depth: 22, count: 3000, source: 0x3b | EXP_SOURCE_STOCKFISH, flags: 1,
+            wdl_w: 1000, wdl_l: 1000, nnue_eval: EXP_SCORE_NONE, jug_score: 0, sf_score: sf, clrsrc_score: EXP_SCORE_NONE,
+        };
+        let book = [mk(e7e5, -23), mk(c7c5, -29), mk(c7c6, -41), mk(e7e6, -40)];
+        let mut run = |band: i8, tag: &str| {
+            let mut seen = std::collections::HashSet::new();
+            for seed in 0..64u64 {
+                let mv = probe_tmp_book_band(tag, &book, &mut pos, 2, seed, band).unwrap();
+                seen.insert(encode_poly_move(mv));
+            }
+            seen
+        };
+        let eq = run(BAND_EQUAL, "band_eq");
+        assert!(!eq.contains(&e7e6), "EQUAL: 1...e6 nie");
+        assert_eq!(eq.len(), 3, "EQUAL: e5/c5/c6 alle im Pool");
+        let st = run(BAND_STRONGER, "band_st");
+        assert_eq!(st, [e7e5].into_iter().collect(), "STRONGER: nur 1...e5");
+        let wk = run(BAND_WEAKER, "band_wk");
+        assert_eq!(wk, [c7c6, c7c5].into_iter().collect(), "WEAKER: c6 und c5");
+        // Variety 0 (deterministisch): Band greift auch dort (bester SF-Zug im Schnitt).
+        let mv = probe_tmp_book_band("band_v0", &book, &mut pos, 0, 0, BAND_WEAKER).unwrap();
+        assert_eq!(encode_poly_move(mv), c7c5, "WEAKER v0: c5 (-29) vor c6 (-41)");
+        // Leerer Schnitt = kein Eingriff: Legacy-Knoten mit einzigem Zug e6 bleibt spielbar.
+        let only_e6 = [ExpEntry { source: 0x3b, sf_score: EXP_SCORE_NONE, clrsrc_score: 50, ..mk(e7e6, 0) }];
+        let mv = probe_tmp_book_band("band_fallback", &only_e6, &mut pos, 2, 1, BAND_EQUAL).unwrap();
+        assert_eq!(encode_poly_move(mv), e7e6, "Erlaubtes nicht im Pool -> Pool unveraendert");
+        // Knoten ohne Repertoire-Eintrag: unveraendert.
+        assert!(repertoire_allowed(0x1234, BAND_STRONGER).is_none());
+    }
+
+    #[test]
+    fn probe_best_oracle_mode_compares_on_sf_scale() {
+        // Oracle-Modus (22.10.2026): Berlin-Knoten nachgestellt. 4.O-O traegt einen eigenen Harvest-
+        // clrsrc_score +94 @d28, 4.d3 nur jug 0 @d5 -> Legacy-Cutoff (94-30) wirft d3 raus ("immer Rio").
+        // Mit SF-Orakel (O-O +25, d3 +13) vergleicht probe_best nur noch sf_score: Variety 2
+        // (20 cp) = {O-O, d3}; Variety 1 (10 cp) = {O-O}; Variety 0 = O-O. Nc3 ohne Orakel-Urteil nie.
+        crate::init_tables();
+        let mut pos = Position::startpos();
+        let key = polyglot_hash(&pos);
+        let e2e4 = 0x031c; // steht hier stellvertretend fuer O-O (Startstellung, drei legale Zuege reichen)
+        let d2d3 = 0x02d3;
+        let b1c3 = 0x0052;
+        let mk = |pm: u16, score: i16, depth: i16, count: u16, src: u8, jug: i16, sf: i16, cl: i16| ExpEntry {
+            key, packed_move: pm, score, depth, count, source: src, flags: 1, wdl_w: count / 3, wdl_l: count / 3,
+            nnue_eval: EXP_SCORE_NONE, jug_score: jug, sf_score: sf, clrsrc_score: cl,
+        };
+        // Legacy-Knoten (kein SF-Bit): nur der Anker spielbar.
+        let legacy = [
+            mk(e2e4, 94, 28, 15249, 0x3b, 0, EXP_SCORE_NONE, 94),
+            mk(d2d3, 0, 5, 2558, 0x1b, 0, EXP_SCORE_NONE, EXP_SCORE_NONE),
+            mk(b1c3, 0, 0, 58, 0x18, EXP_SCORE_NONE, EXP_SCORE_NONE, EXP_SCORE_NONE),
+        ];
+        for seed in 0..24u64 {
+            let mv = probe_tmp_book("oracle_legacy", &legacy, &mut pos, 2, seed).unwrap();
+            assert_eq!(encode_poly_move(mv), e2e4, "Legacy: Cutoff haelt den Ein-Zug-Pool (seed {})", seed);
+        }
+        // Orakel-Knoten: SF-Bit + sf_score auf O-O und d3 (Nc3 bleibt ohne Urteil).
+        let oracle = [
+            mk(e2e4, 94, 28, 15249, 0x3b | EXP_SOURCE_STOCKFISH, 0, 25, 94),
+            mk(d2d3, 0, 5, 2558, 0x1b | EXP_SOURCE_STOCKFISH, 0, 13, EXP_SCORE_NONE),
+            mk(b1c3, 0, 0, 58, 0x18, EXP_SCORE_NONE, EXP_SCORE_NONE, EXP_SCORE_NONE),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..48u64 {
+            let mv = probe_tmp_book("oracle_v2", &oracle, &mut pos, 2, seed).unwrap();
+            let pm = encode_poly_move(mv);
+            assert_ne!(pm, b1c3, "ohne Orakel-Urteil nicht im Pool (seed {})", seed);
+            seen.insert(pm);
+        }
+        assert_eq!(seen.len(), 2, "Variety 2: O-O und d3 beide im Orakel-Pool");
+        for seed in 0..24u64 {
+            let mv = probe_tmp_book("oracle_v1", &oracle, &mut pos, 1, seed).unwrap();
+            assert_eq!(encode_poly_move(mv), e2e4, "Variety 1 (10 cp): d3 (-12) faellt raus (seed {})", seed);
+        }
+        let mv = probe_tmp_book("oracle_v0", &oracle, &mut pos, 0, 0).unwrap();
+        assert_eq!(encode_poly_move(mv), e2e4, "Variety 0: SF-bester Zug");
+        // Nur EIN Orakel-Eintrag -> kein Vergleichsmassstab -> Legacy-Regel (unveraendert).
+        let single = [
+            mk(e2e4, 94, 28, 15249, 0x3b | EXP_SOURCE_STOCKFISH, 0, 25, 94),
+            mk(d2d3, 0, 5, 2558, 0x1b, 0, EXP_SCORE_NONE, EXP_SCORE_NONE),
+        ];
+        for seed in 0..24u64 {
+            let mv = probe_tmp_book("oracle_single", &single, &mut pos, 2, seed).unwrap();
+            assert_eq!(encode_poly_move(mv), e2e4, "ein Orakel-Eintrag = Legacy-Verhalten (seed {})", seed);
+        }
+    }
+
+    #[test]
+    fn probe_best_oracle_mode_no_popularity_gate() {
+        // Startstellung live (Base 53035bcb): Nf3 +30/1.746x, c4 +22/4.333x, d4 +34/15.374x, e4 +28/44.289x.
+        // Popularity-Floor 44.289/20 = 2.214 warf 1.Nf3 (SF-zweitbester) raus. Im Orakel-Pool sind alle
+        // Zuege SF-vermessen -> kein Gate, alle vier spielbar (Variety 2, 20 cp um +34).
+        crate::init_tables();
+        let mut pos = Position::startpos();
+        let key = polyglot_hash(&pos);
+        let g1f3 = 0x0195;
+        let c2c4 = 0x029a;
+        let d2d4 = 0x02db;
+        let e2e4 = 0x031c;
+        let mk = |pm: u16, count: u16, sf: i16| ExpEntry {
+            key, packed_move: pm, score: 0, depth: 6, count, source: 0x1b | EXP_SOURCE_STOCKFISH, flags: 1,
+            wdl_w: count / 3, wdl_l: count / 3, nnue_eval: EXP_SCORE_NONE, jug_score: 0, sf_score: sf,
+            clrsrc_score: EXP_SCORE_NONE,
+        };
+        let node = [mk(g1f3, 1746, 30), mk(c2c4, 4333, 22), mk(d2d4, 15374, 34), mk(e2e4, 44289, 28)];
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..96u64 {
+            let mv = probe_tmp_book("oracle_nogate", &node, &mut pos, 2, seed).unwrap();
+            seen.insert(encode_poly_move(mv));
+        }
+        assert!(seen.contains(&g1f3), "1.Nf3 (1.746x) muss im Orakel-Pool spielbar sein");
+        assert_eq!(seen.len(), 4, "alle vier SF-gleichwertigen Zuege im Pool");
+        // Variety 1 (10 cp um +34): Nf3 +30 und e4 +28 bleiben, c4 +22 faellt.
+        let mut seen1 = std::collections::HashSet::new();
+        for seed in 0..96u64 {
+            seen1.insert(encode_poly_move(probe_tmp_book("oracle_nogate1", &node, &mut pos, 1, seed).unwrap()));
+        }
+        assert!(!seen1.contains(&c2c4));
+        assert_eq!(seen1.len(), 3);
+    }
+
+    #[test]
+    fn probe_best_oracle_anchor_ignores_floored_best() {
+        // SF-bester Zug c4 (-28) ist gefloort (0W/8L); Anker muss der beste LEBENDE Zug sein (d4 -30),
+        // sonst faellt e4 (-50) mit 22 cp Abstand zum toten Anker aus dem Pool (tol 20).
+        crate::init_tables();
+        let mut pos = Position::startpos();
+        let key = polyglot_hash(&pos);
+        let e2e4 = 0x031c;
+        let d2d4 = 0x02db;
+        let c2c4 = 0x029a;
+        let mk = |pm: u16, count: u16, w: u16, l: u16, sf: i16| ExpEntry {
+            key, packed_move: pm, score: 0, depth: 6, count, source: 0x1b | EXP_SOURCE_STOCKFISH, flags: 1,
+            wdl_w: w, wdl_l: l, nnue_eval: EXP_SCORE_NONE, jug_score: 0, sf_score: sf, clrsrc_score: EXP_SCORE_NONE,
+        };
+        let node = [mk(e2e4, 801, 431, 220, -50), mk(d2d4, 8774, 2661, 2873, -30), mk(c2c4, 500, 0, 8, -28)];
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..48u64 {
+            let mv = probe_tmp_book("oracle_anchor", &node, &mut pos, 2, seed).unwrap();
+            let pm = encode_poly_move(mv);
+            assert_ne!(pm, c2c4, "gefloorter Zug bleibt draussen (seed {})", seed);
+            seen.insert(pm);
+        }
+        assert_eq!(seen.len(), 2, "Anker auf d4 (-30): e4 (-50) bleibt im 20-cp-Pool");
+    }
+
+    #[test]
+    fn merge_entries_pseudo_zero_without_depth_does_not_inherit_depth() {
+        // Basis: jug -47 @d6; Overlay: Harvest-Replay src 0x28, clrsrc_score 0, depth 0.
+        // Ergebnis darf kein clrsrc-Urteil tragen: clrsrc_score NONE, depth 6 (jug), Mirror = jug.
+        let key = 0x578b79b22261789c_u64;
+        let base = ExpEntry {
+            key, packed_move: 0x72b, score: -47, depth: 6, count: 100, source: EXP_SOURCE_JUGERNAUT, flags: 1,
+            wdl_w: 10, wdl_l: 20, nnue_eval: EXP_SCORE_NONE, jug_score: -47, sf_score: EXP_SCORE_NONE,
+            clrsrc_score: EXP_SCORE_NONE,
+        };
+        let overlay = ExpEntry {
+            key, packed_move: 0x72b, score: 0, depth: 0, count: 13183, source: 0x28, flags: 0,
+            wdl_w: 500, wdl_l: 300, nnue_eval: EXP_SCORE_NONE, jug_score: EXP_SCORE_NONE, sf_score: EXP_SCORE_NONE,
+            clrsrc_score: 0,
+        };
+        for clrsrc_first in [true, false] {
+            let out = merge_entries(&[base, overlay], clrsrc_first);
+            assert_eq!(out.len(), 1);
+            let e = out[0];
+            assert_eq!(e.clrsrc_score, EXP_SCORE_NONE, "Pseudo-Null ohne Tiefe ist kein Urteil");
+            assert_eq!(e.depth, 6);
+            assert_eq!(e.score, -47, "Mirror = jug (clrsrc_first={})", clrsrc_first);
+            assert_eq!(e.count, 13283);
+            assert_eq!(e.jug_score, -47);
+        }
+        // Echter clrsrc-Score mit Tiefe gewinnt weiterhin.
+        let real = ExpEntry { clrsrc_score: 55, depth: 22, source: 0x28, ..overlay };
+        let out = merge_entries(&[base, real], true);
+        assert_eq!(out[0].clrsrc_score, 55);
+        assert_eq!(out[0].depth, 22);
+        assert_eq!(out[0].score, 55);
+    }
+
+    #[test]
+    fn probe_best_oracle_mode_wdl_floor_only() {
+        // Oracle-Modus, WDL: der geschwister-relative Test entfaellt (unsere eigenen Siege blaehen die
+        // Siegquote des gespielten Zugs auf: 1.d4 e6 431/220 vs Nf6 2661/2873 aus der Basis), der
+        // absolute Floor (D) bleibt (0 Siege bei >= 6 Niederlagen / <= 10 % bei >= 10).
+        crate::init_tables();
+        let mut pos = Position::startpos();
+        let key = polyglot_hash(&pos);
+        let e2e4 = 0x031c;
+        let d2d4 = 0x02db;
+        let c2c4 = 0x029a;
+        let mk = |pm: u16, count: u16, w: u16, l: u16, sf: i16| ExpEntry {
+            key, packed_move: pm, score: 0, depth: 6, count, source: 0x1b | EXP_SOURCE_STOCKFISH, flags: 1,
+            wdl_w: w, wdl_l: l, nnue_eval: EXP_SCORE_NONE, jug_score: 0, sf_score: sf, clrsrc_score: EXP_SCORE_NONE,
+        };
+        // e2e4: gespielter Zug mit aufgeblasener Siegquote (66 %); d2d4: Basis-Quote 48 %, SF gleichwertig;
+        // c2c4: SF-bester, aber 0 Siege / 8 Niederlagen -> Floor.
+        let node = [mk(e2e4, 801, 431, 220, -45), mk(d2d4, 8774, 2661, 2873, -30), mk(c2c4, 500, 0, 8, -28)];
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..48u64 {
+            let mv = probe_tmp_book("oracle_wdl", &node, &mut pos, 2, seed).unwrap();
+            let pm = encode_poly_move(mv);
+            assert_ne!(pm, c2c4, "absoluter Floor gilt auch im Orakel-Modus (seed {})", seed);
+            seen.insert(pm);
+        }
+        assert_eq!(seen.len(), 2, "relativer WDL-Test entfaellt: e2e4 UND d2d4 im Pool");
+        // Alle Orakel-Zuege unter dem Floor -> None (die Suche entscheidet), kein Re-Admit.
+        let dead = [mk(e2e4, 20, 0, 9, -20), mk(d2d4, 30, 1, 12, -22)];
+        assert!(probe_tmp_book("oracle_dead", &dead, &mut pos, 2, 1).is_none());
+    }
+
+    #[test]
+    fn probe_best_absolute_wdl_floor() {
+        // (D) Absoluter Floor: evaluierter Einzeleintrag (Harvest, src=SELFPLAY|clrsrc) mit klar
+        // verlierender Bilanz darf nicht mehr gespielt werden (LKWgX6pS, 10.f3 0W/15L).
+        crate::init_tables();
+        let dir = std::env::temp_dir();
+        let mut pos = Position::startpos();
+        let key = polyglot_hash(&pos);
+        let run = |tag: &str, w: u16, l: u16, pos: &mut Position| -> Option<Move> {
+            let path = dir.join(format!("clrsrc_test_floor_{}.book", tag));
+            let mut buf = Vec::new();
+            buf.extend_from_slice(JBK2_MAGIC);
+            buf.extend_from_slice(&2u16.to_le_bytes()); // version
+            buf.extend_from_slice(&1u16.to_le_bytes()); // flags SORTED
+            buf.extend_from_slice(&1u64.to_le_bytes()); // entry_count
+            buf.extend_from_slice(&0u64.to_le_bytes()); // timestamp
+            buf.extend_from_slice(&0u64.to_le_bytes()); // reserved
+            let e = ExpEntry {
+                key, packed_move: 0x031c /* e2e4 */, score: -12, depth: 20, count: w + l + 1,
+                source: 0x28, flags: 1, wdl_w: w, wdl_l: l,
+                nnue_eval: EXP_SCORE_NONE, jug_score: EXP_SCORE_NONE, sf_score: EXP_SCORE_NONE,
+                clrsrc_score: -12,
+            };
+            buf.extend_from_slice(&e.to_bytes());
+            std::fs::write(&path, &buf).unwrap();
+            let book = ExpBook::load(path.to_str().unwrap()).expect("book loads");
+            let mv = book.probe_best(pos, 2, 12345, BAND_EQUAL);
+            let _ = std::fs::remove_file(&path);
+            mv
+        };
+        assert!(run("0_15", 0, 15, &mut pos).is_none(), "0W/15L muss raus");
+        assert!(run("0_6", 0, 6, &mut pos).is_none(), "0W/6L muss raus");
+        assert!(run("1_15", 1, 15, &mut pos).is_none(), "1W/15L (6 %) muss raus");
+        assert!(run("0_5", 0, 5, &mut pos).is_some(), "0W/5L bleibt (unter Stichprobe)");
+        assert!(run("2_10", 2, 10, &mut pos).is_some(), "2W/10L (17 %) bleibt");
+        assert!(run("6_17", 6, 17, &mut pos).is_some(), "6W/17L bleibt");
+        assert!(run("0_0", 0, 0, &mut pos).is_some(), "ohne Bilanz bleibt");
     }
 
     #[test]

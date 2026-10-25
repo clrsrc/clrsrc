@@ -353,4 +353,5 @@ pub struct UndoInfo {
     pub halfmove_clock: u16,
     pub hash: u64,
     pub pawn_hash: u64,
+    pub nonpawn_hash: [u64; 2],
 }

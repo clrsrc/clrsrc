@@ -17,13 +17,18 @@ distributed cluster of laptops and smartphones.
 - **Original Rust engine** — bitboard board representation, magic-bitboard move
   generation, fully legal move generation, Zobrist hashing.
 - **Self-trained NNUE evaluation** — a `768 → 1024` perspective network with
-  16 king-input buckets, 8 output buckets and SCReLU activation, trained with
+  16 king-input buckets, 8 output buckets and SCReLU activation in a
+  side-to-move-coherent feature encoding, trained with
   [bullet](https://github.com/jw1912/bullet) on self-play positions that
-  were re-labelled ("rescored") with Stockfish evaluations.
+  were re-labelled ("rescored") with Stockfish evaluations. The shipped net
+  carries a small **uncertainty head** that feeds time management (not the
+  search), and a Finny-table accumulator cache keeps king moves cheap.
 - **Modern search** — iterative deepening, principal variation search,
-  transposition table, null-move pruning, late move reductions, futility &
-  reverse-futility pruning, SEE-based move ordering, history / continuation /
-  capture history heuristics, singular extensions, correction history.
+  transposition table, staged move picker, null-move pruning with TT gate,
+  late move reductions, futility & reverse-futility pruning, two-stage
+  ProbCut, SEE-based move ordering, history / continuation / capture / root
+  history heuristics, singular extensions, pawn and non-pawn correction
+  history.
 - **Lazy SMP** — near-linear scaling measured at ~6.7× on 7 threads.
 - **Syzygy tablebases** — endgame probing via
   [shakmaty-syzygy](https://github.com/niklasf/shakmaty-syzygy).
@@ -40,14 +45,18 @@ The [Releases](../../releases) page provides:
 
 | Artifact | Description |
 |----------|-------------|
-| `clrsrc-1.2.0-windows-x86_64.exe` | Windows x86-64 binary — **self-contained** (the NNUE is embedded); portable build (`x86-64-v2` baseline + runtime AVX2/AVX-512 dispatch for the NNUE); build from source with `target-cpu=native` for a small extra speed-up |
-| `clrsrc_v32_seed_b.nnue` | The trained evaluation network (optional — already embedded in the binary; only needed to override `EvalFile`) |
+| `clrsrc-1.4.0-windows-x86_64.exe` | Windows x86-64 binary — **self-contained** (the network is embedded); portable build (`x86-64-v2` baseline + runtime AVX2/AVX-512 dispatch for the NNUE); build from source with `target-cpu=native` for a small extra speed-up |
+| `clrsrc_d1_stmcoh_u1.clru1` | The trained evaluation network as a CLRU1 container (base net + uncertainty head). Optional — already embedded in the binary; needed only to override `EvalFile` or to **build from source** (see below) |
 | `jugernaut_v4.book` | Opening / experience book in JBK2 format (optional — see below) |
 
 The default network is **embedded in the binary** (since 1.1.1), so the bare
 executable plays at full strength with nothing else in the folder. To run a
-*different* network, point the `EvalFile` UCI option at a `.nnue` file (this
-overrides the embedded net).
+*different* network, point the `EvalFile` UCI option at a `.nnue` / `.clru1`
+file (this overrides the embedded net). The embedded net uses the
+side-to-move-coherent encoding; a net in the classic encoding (clrsrc ≤ 1.3.0
+nets) additionally needs `setoption name StmCoherent value false` and
+`setoption name URiskFixedFormula value false` — see
+[`NNUE_FORMAT.md`](NNUE_FORMAT.md).
 
 **Opening book.** clrsrc now ships an opening/experience book,
 `jugernaut_v4.book` (~192k positions, JBK2 v2 format). It was generated entirely
@@ -66,13 +75,18 @@ clrsrc also still supports any standard Polyglot `.bin` book via the legacy
 ```bash
 git clone <repo-url>
 cd clrsrc
+# the default network is embedded at compile time (include_bytes!) and is NOT
+# stored in git — download it from the Releases page into the repository root:
+#   clrsrc_d1_stmcoh_u1.clru1
 cargo build --release
 # binary at target/release/clrsrc
 ```
 
-A native build (`.cargo/config.toml` sets `target-cpu=native`) is recommended —
-it lets the compiler use the best available SIMD (AVX2/AVX-512) for the NNUE
-inner loop, which is a large NPS win over a generic build.
+The shipped `.cargo/config.toml` targets the portable `x86-64-v2` baseline; the
+AVX2 / AVX-512 NNUE kernels are selected at **runtime**, so the generic build
+already uses the best SIMD your CPU has. Building with
+`RUSTFLAGS="-C target-cpu=native"` gives a small extra speed-up on the machine
+you build on.
 
 Requirements: a recent stable Rust toolchain (see [rustup.rs](https://rustup.rs)).
 
@@ -96,7 +110,7 @@ From the command line:
 ```
 $ ./clrsrc
 uci
-id name clrsrc 1.2.0
+id name clrsrc 1.4.0
 ...
 uciok
 ```
@@ -107,7 +121,11 @@ uciok
 |--------|---------|---------|
 | `Hash` | 64 | Transposition-table size in MB |
 | `Threads` | 1 | Search threads (Lazy SMP) |
-| `EvalFile` | *(embedded)* | Path to an NNUE file to use instead of the embedded default |
+| `EvalFile` | *(embedded)* | Path to an NNUE / CLRU1 file to use instead of the embedded default |
+| `StmCoherent` | true | Feature encoding of the loaded net: `true` for the embedded net and other stm-coherent nets, `false` for classic nets |
+| `URiskFixedFormula` | true | Risk formula of the uncertainty head (`true` for the embedded net) |
+| `Contempt` | 0 | Draw-score contempt in cp, applied relative to the engine's own colour (`0` = off) |
+| `OppBand` | 0 | Experience-book repertoire band: `-1` weaker opponent, `0` neutral, `1` stronger opponent |
 | `OwnBook` | false | Use a Polyglot opening book |
 | `BookFile` | — | Path to the Polyglot `.bin` book |
 | `BestBookMove` | true | Pick the highest-weighted book move (vs. weighted-random) |
@@ -119,8 +137,16 @@ uciok
 | `SyzygyPath` | — | Directory with Syzygy tablebase files |
 | `SyzygyProbeDepth` | 1 | Minimum depth for TB probing |
 | `SyzygyProbeLimit` | 6 | Max pieces to probe |
+| `Syzygy50MoveRule` | true | Respect the 50-move rule in tablebase probes |
 | `Ponder` | true | Allow pondering |
-| `LongTimeNMP` | false | Long-time-control null-move tweak |
+| `URiskExtension` | true | Time management: extend the *soft* budget when the uncertainty head flags the root position as risky |
+| `URiskThreshold` / `URiskExtend` / `URiskMinPly` | 75 / 50 / 16 | Risk percentile, extension in % of the soft budget, first ply it may fire |
+| `URiskModeTwoStage` / `URiskVThreshold` | false / 93 | Alternative two-stage trigger (eval-magnitude pool first, risk as a sieve) |
+| `ConvFloor` | true | Time management: conversion floor in clearly winning, low-piece endgames |
+| `ConvThreshold` / `ConvExtend` / `ConvMaxPieces` / `ConvMinRemaining` | 200 / 50 / 16 / 5000 | Conversion-floor gates (cp, %, pieces, ms) |
+| `URiskLog` / `ConvLog` | false | Print `info string` lines when the respective trigger fires |
+| `LongTimeNMP` | false | Documented no-op (kept for config compatibility) |
+| `BotTiming` / `BotMoveOverhead` / `BotClockReserve` | 0 / 100 / 0 | Diagnostic: reproduce how a bot host hands over the clock (measurement only) |
 
 ### Other commands
 

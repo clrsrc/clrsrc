@@ -17,7 +17,7 @@ tunable!(RFP_DEPTH, 7, 4, 12);            // SPSA v2: 8→7 (-52.5 ELO, LOS 99.4
 
 // NMP (Null Move Pruning)
 tunable!(NMP_BASE, 3, 2, 5);
-tunable!(NMP_DEPTH_DIV, 6, 3, 12);
+tunable!(NMP_DEPTH_DIV, 3, 3, 12);
 tunable!(NMP_EVAL_DIV, 230, 100, 400);     // SPSA v2: 200→230 (+29 ELO, LOS 93.4%)
 tunable!(NMP_EVAL_MAX, 3, 1, 6);
 
@@ -54,8 +54,22 @@ tunable!(PROBCUT_MARGIN, 80, 50, 200);   // SPSA: 100→80
 tunable!(PROBCUT_DEPTH, 5, 3, 8);
 
 // Singular Extension
-tunable!(SE_DEPTH, 8, 5, 12);
-tunable!(SE_MARGIN_MUL, 3, 1, 4);         // SPSA v2: 2→3 (+17.4 ELO, LOS 81.7%)
+tunable!(SE_DEPTH, 6, 4, 12);            // Rebuild 08.09.2026: 8→6 (+1 bei TT-PV), Referenzform
+tunable!(SE_MARGIN_NUM, 48, 16, 128);    // se_beta = tt_score - depth*NUM/64 (Referenz 48/64; Alt-Form depth*3)
+
+// QSearch futility (search.rs quiescence): futility = stand_pat + QS_FP_MARGIN; Obsidian QsFpMargin 156
+tunable!(QS_FP_MARGIN, 156, 60, 300);
+// QSearch SEE pruning (Obsidian QsSeeMargin -32, search.cpp:590): skip any move with SEE < margin
+tunable!(QS_SEE_MARGIN, -32, -120, 0);
+
+// History Bonus/Malus (Obsidian statBonus/statMalus, search.cpp:220-226): gekappt-linear statt depth^2,
+// gemeinsame Skala fuer Haupt-/Capture-/Continuation-History (Obsidian updateMoveHistories, search.cpp:405-413).
+// bonus(d) = min(STAT_BONUS_LINEAR*d + STAT_BONUS_BIAS, STAT_BONUS_MAX); malus(d) = -(STAT_MALUS_LINEAR*d + STAT_MALUS_BIAS), unkappt (Referenz zeigt keinen Malus-Max).
+tunable!(STAT_BONUS_LINEAR, 175, 50, 400);
+tunable!(STAT_BONUS_BIAS, 15, -50, 100);
+tunable!(STAT_BONUS_MAX, 1409, 200, 3000);
+tunable!(STAT_MALUS_LINEAR, 196, 50, 400);
+tunable!(STAT_MALUS_BIAS, -25, -100, 50);
 
 #[inline]
 pub fn get(param: &AtomicI32) -> i32 {
@@ -81,7 +95,7 @@ pub fn all_params() -> Vec<TuneParam> {
         TuneParam { name: "RFP_MARGIN_NIMP", param: &RFP_MARGIN_NIMP, default: 58, min: 20, max: 100 },
         TuneParam { name: "RFP_DEPTH", param: &RFP_DEPTH, default: 7, min: 4, max: 12 },
         TuneParam { name: "NMP_BASE", param: &NMP_BASE, default: 3, min: 2, max: 5 },
-        TuneParam { name: "NMP_DEPTH_DIV", param: &NMP_DEPTH_DIV, default: 6, min: 3, max: 12 },
+        TuneParam { name: "NMP_DEPTH_DIV", param: &NMP_DEPTH_DIV, default: 3, min: 3, max: 12 },
         TuneParam { name: "NMP_EVAL_DIV", param: &NMP_EVAL_DIV, default: 230, min: 100, max: 400 },
         TuneParam { name: "NMP_EVAL_MAX", param: &NMP_EVAL_MAX, default: 3, min: 1, max: 6 },
         TuneParam { name: "RAZOR_MARGIN", param: &RAZOR_MARGIN, default: 210, min: 100, max: 400 },
@@ -100,7 +114,24 @@ pub fn all_params() -> Vec<TuneParam> {
         TuneParam { name: "ASP_DELTA", param: &ASP_DELTA, default: 21, min: 10, max: 50 },
         TuneParam { name: "PROBCUT_MARGIN", param: &PROBCUT_MARGIN, default: 80, min: 50, max: 200 },
         TuneParam { name: "PROBCUT_DEPTH", param: &PROBCUT_DEPTH, default: 5, min: 3, max: 8 },
-        TuneParam { name: "SE_DEPTH", param: &SE_DEPTH, default: 8, min: 5, max: 12 },
-        TuneParam { name: "SE_MARGIN_MUL", param: &SE_MARGIN_MUL, default: 3, min: 1, max: 4 },
+        TuneParam { name: "SE_DEPTH", param: &SE_DEPTH, default: 6, min: 4, max: 12 },
+        TuneParam { name: "SE_MARGIN_NUM", param: &SE_MARGIN_NUM, default: 48, min: 16, max: 128 },
+        TuneParam { name: "QS_FP_MARGIN", param: &QS_FP_MARGIN, default: 156, min: 60, max: 300 },
+        TuneParam { name: "QS_SEE_MARGIN", param: &QS_SEE_MARGIN, default: -32, min: -120, max: 0 },
+        TuneParam { name: "STAT_BONUS_LINEAR", param: &STAT_BONUS_LINEAR, default: 175, min: 50, max: 400 },
+        TuneParam { name: "STAT_BONUS_BIAS", param: &STAT_BONUS_BIAS, default: 15, min: -50, max: 100 },
+        TuneParam { name: "STAT_BONUS_MAX", param: &STAT_BONUS_MAX, default: 1409, min: 200, max: 3000 },
+        TuneParam { name: "STAT_MALUS_LINEAR", param: &STAT_MALUS_LINEAR, default: 196, min: 50, max: 400 },
+        TuneParam { name: "STAT_MALUS_BIAS", param: &STAT_MALUS_BIAS, default: -25, min: -100, max: 50 },
     ]
+}
+
+#[inline]
+pub fn stat_bonus(depth: i32) -> i32 {
+    (get(&STAT_BONUS_LINEAR) * depth + get(&STAT_BONUS_BIAS)).min(get(&STAT_BONUS_MAX))
+}
+
+#[inline]
+pub fn stat_malus(depth: i32) -> i32 {
+    -(get(&STAT_MALUS_LINEAR) * depth + get(&STAT_MALUS_BIAS))
 }

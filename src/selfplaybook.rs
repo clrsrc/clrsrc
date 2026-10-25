@@ -172,7 +172,7 @@ fn play_game(
         // full-search instead and record clrsrc's own pick.
         let in_window = ply < RECORD_PLIES;
         let book_move = if in_window {
-            book.and_then(|b| b.probe_best(&mut pos, DIVERSITY_VARIETY, rng.next_u64()))
+            book.and_then(|b| b.probe_best(&mut pos, DIVERSITY_VARIETY, rng.next_u64(), crate::book::BAND_EQUAL))
         } else { None };
 
         let (played_move, played_score, played_depth) = match book_move {
@@ -258,168 +258,6 @@ fn play_game(
     out
 }
 
-// ---- Seeded mode (targeted line, e.g. anti-Kan White) ----
-// genbook is deterministic out of book, so from a fixed seed position every game would collapse
-// to one line. Seeded mode injects diversity: at the seed it forces one of a candidate-move list
-// (clean per-move WDL attribution), then plays a few HCE-near-best random plies for spread, then
-// full-searches to the result. Only the seed move is recorded → the overlay carries one entry per
-// candidate at the seed key, count/WDL accumulated. Fold into v4 with expmerge, A/B with the
-// clrsrc binary; enough decisive games let book.rs:716 (sibling-relative) demote losing siblings.
-#[derive(Clone)]
-pub struct SeedConfig {
-    pub fen: String,
-    pub cand_moves_uci: Vec<String>, // forced candidates at the seed; empty => clrsrc full-search best
-    pub explore_plies: u32,          // random HCE-near-best plies after the seed move (diversity)
-}
-/// Explore-ply moves are picked uniformly among legal moves within this HCE margin of the best —
-/// cheap anti-blunder filter (full NNUE per move would be costly; HCE catches hanging material).
-const EXPLORE_HCE_MARGIN: i32 = 120;
-/// Reject a seeded game whose position after the explore phase is already lopsided (a random ply
-/// blundered) — keeps the candidate's WDL drawn from balanced continuations (mirrors datagen).
-const SEED_VERIFY_LIMIT: i32 = 1000;
-
-/// Pick a uniformly-random move among those within `margin` cp (HCE, side-to-move view) of the best.
-fn pick_reasonable(pos: &mut Position, legal: &[Move], rng: &mut Rng, margin: i32) -> Move {
-    let mut scored: Vec<(Move, i32)> = Vec::with_capacity(legal.len());
-    for &mv in legal {
-        let undo = pos.make_move(mv);
-        // eval::evaluate returns the new side-to-move's view; negate for the mover we just played.
-        let v = -crate::eval::evaluate(pos);
-        pos.unmake_move(mv, undo);
-        scored.push((mv, v));
-    }
-    let best = scored.iter().map(|x| x.1).max().unwrap();
-    let pool: Vec<Move> = scored.iter().filter(|x| x.1 >= best - margin).map(|x| x.0).collect();
-    pool[(rng.next_u64() % pool.len() as u64) as usize]
-}
-
-/// Play one seeded self-play game; record only the seed move (WDL filled from the final result).
-fn play_game_seeded(
-    info_white: &mut SearchInfo,
-    info_black: &mut SearchInfo,
-    rng: &mut Rng,
-    seed: &SeedConfig,
-    cand_moves: &[Move],
-    soft_nodes: u64,
-) -> Vec<ExpEntry> {
-    let mut pos = Position::from_fen(&seed.fen).expect("valid seed FEN");
-    let mut hash_history: Vec<u64> = vec![pos.hash];
-    let seed_key = book::polyglot_hash(&pos);
-    let mover_is_white = pos.side == WHITE;
-
-    // --- ply 0: the measured move at the seed position ---
-    let chosen = if cand_moves.is_empty() {
-        let info0 = if mover_is_white { &mut *info_white } else { &mut *info_black };
-        let (best, _s, _d) = search_pos(&mut pos, info0, &hash_history, soft_nodes);
-        if best == Move::NULL { return Vec::new(); }
-        best
-    } else {
-        cand_moves[(rng.next_u64() % cand_moves.len() as u64) as usize]
-    };
-    // clrsrc's eval of the move = mover-perspective eval of the child (mini-search, negated).
-    pos.make_move(chosen);
-    hash_history.push(pos.hash);
-    let (mini_score, mini_depth) = {
-        let info_c = if pos.side == WHITE { &mut *info_white } else { &mut *info_black };
-        let (_m, child_stm, child_depth) = search_pos(&mut pos, info_c, &hash_history, MINI_SEARCH_NODES);
-        (-child_stm, child_depth)
-    };
-    let pending = PendingEntry {
-        key: seed_key,
-        packed_move: book::encode_poly_move(chosen),
-        clrsrc_score: mini_score.clamp(-32000, 32000) as i16,
-        depth: mini_depth.clamp(0, i16::MAX as i32) as i16,
-        mate: mini_score.abs() >= MINIMUM_MATE_SCORE,
-        mover_is_white,
-    };
-
-    let mut game_result: u8 = 1; // 2=white win, 1=draw, 0=black win
-    let mut ply: u32 = 1;
-
-    // --- explore phase: HCE-near-best random plies for diversity (not recorded) ---
-    let mut explored = 0u32;
-    while explored < seed.explore_plies {
-        let rep = hash_history.iter().filter(|&&h| h == pos.hash).count();
-        if rep >= 3 || pos.halfmove_clock >= 100 { break; }
-        let legal = get_legal_moves(&mut pos);
-        if legal.is_empty() {
-            if pos.is_in_check() { game_result = if pos.side == WHITE { 0 } else { 2 }; }
-            return fill_seeded(pending, game_result);
-        }
-        let mv = pick_reasonable(&mut pos, &legal, rng, EXPLORE_HCE_MARGIN);
-        pos.make_move(mv);
-        hash_history.push(pos.hash);
-        ply += 1;
-        explored += 1;
-    }
-
-    // --- sanity gate: reject lopsided post-explore positions (random-ply blunder) ---
-    {
-        let info_g = if pos.side == WHITE { &mut *info_white } else { &mut *info_black };
-        let (_m, stm_score, _d) = search_pos(&mut pos, info_g, &hash_history, MINI_SEARCH_NODES);
-        if stm_score.abs() > SEED_VERIFY_LIMIT { return Vec::new(); } // drop, don't record
-    }
-
-    // --- play-out phase: full-search to the result with adjudication (not recorded) ---
-    let mut adj_white = 0i32;
-    let mut adj_black = 0i32;
-    let mut draw_adj = 0i32;
-    loop {
-        if ply >= MAX_GAME_MOVES { break; }
-        let rep = hash_history.iter().filter(|&&h| h == pos.hash).count();
-        if rep >= 3 || pos.halfmove_clock >= 100 { break; }
-        let legal = get_legal_moves(&mut pos);
-        if legal.is_empty() {
-            if pos.is_in_check() { game_result = if pos.side == WHITE { 0 } else { 2 }; }
-            break;
-        }
-        let stm_white = pos.side == WHITE;
-        let info = if stm_white { &mut *info_white } else { &mut *info_black };
-        let (best_move, score, _depth) = search_pos(&mut pos, info, &hash_history, soft_nodes);
-        if best_move == Move::NULL { break; }
-
-        if score.abs() >= WIN_ADJ_SCORE {
-            if (stm_white && score > 0) || (!stm_white && score < 0) { adj_white += 1; adj_black = 0; }
-            else { adj_black += 1; adj_white = 0; }
-        } else { adj_white = 0; adj_black = 0; }
-        if adj_white >= WIN_ADJ_COUNT { game_result = 2; break; }
-        if adj_black >= WIN_ADJ_COUNT { game_result = 0; break; }
-        if ply >= DRAW_ADJ_MIN_PLY && score.abs() <= DRAW_ADJ_SCORE { draw_adj += 1; } else { draw_adj = 0; }
-        if draw_adj >= DRAW_ADJ_COUNT { game_result = 1; break; }
-
-        pos.make_move(best_move);
-        hash_history.push(pos.hash);
-        ply += 1;
-    }
-    fill_seeded(pending, game_result)
-}
-
-/// Fill WDL on the single seeded pending entry from the final result and emit the overlay entry.
-fn fill_seeded(p: PendingEntry, game_result: u8) -> Vec<ExpEntry> {
-    let (w, l) = match game_result {
-        2 => if p.mover_is_white { (1u16, 0u16) } else { (0, 1) },
-        0 => if p.mover_is_white { (0, 1) } else { (1, 0) },
-        _ => (0, 0),
-    };
-    let mut flags = EXP_FLAG_VALIDATED;
-    if p.mate { flags |= EXP_FLAG_MATE; }
-    vec![ExpEntry {
-        key: p.key,
-        packed_move: p.packed_move,
-        score: p.clrsrc_score,
-        depth: p.depth,
-        count: 1,
-        source: EXP_SOURCE_SELFPLAY | EXP_SOURCE_ENGINE, // 0x28
-        flags,
-        wdl_w: w,
-        wdl_l: l,
-        nnue_eval: EXP_SCORE_NONE,
-        jug_score: EXP_SCORE_NONE,
-        sf_score: EXP_SCORE_NONE,
-        clrsrc_score: p.clrsrc_score,
-    }]
-}
-
 /// Load the NNUE the same way datagen does (cwd, then next to / above the exe).
 fn load_nnue(info_white: &mut SearchInfo, info_black: &mut SearchInfo, verbose: bool) {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
@@ -445,50 +283,24 @@ fn load_nnue(info_white: &mut SearchInfo, info_black: &mut SearchInfo, verbose: 
 }
 
 /// Run multi-threaded clrsrc self-play book generation.
-pub fn run_genbook(num_games: u32, soft_nodes: u64, output_path: &str, num_threads: u32, book_path: Option<&str>, seed: Option<SeedConfig>) {
+pub fn run_genbook(num_games: u32, soft_nodes: u64, output_path: &str, num_threads: u32, book_path: Option<&str>) {
     let threads = num_threads.max(1);
     let book: Option<Arc<ExpBook>> = book_path.and_then(|p| ExpBook::load(p).map(Arc::new));
     if book_path.is_some() && book.is_none() {
         eprintln!("genbook: ERROR — could not load diversity book {:?} (expected JBK2/v4 format)", book_path);
         return;
     }
-
-    // Parse the seed candidate moves once (need a Position at the seed to decode UCI).
-    let seed_parsed: Option<(SeedConfig, Vec<Move>)> = match seed {
-        Some(sc) => {
-            let probe = match Position::from_fen(&sc.fen) {
-                Ok(p) => p,
-                Err(e) => { eprintln!("genbook: ERROR — invalid --seed-fen {:?}: {}", sc.fen, e); return; }
-            };
-            let mut cmoves = Vec::new();
-            for u in &sc.cand_moves_uci {
-                match probe.parse_uci_move(u) {
-                    Some(mv) => cmoves.push(mv),
-                    None => { eprintln!("genbook: ERROR — illegal/unparsable candidate move {:?} at seed", u); return; }
-                }
-            }
-            Some((sc, cmoves))
-        }
-        None => None,
-    };
-
     let writer = Arc::new(Mutex::new(OverlayWriter::open(output_path)));
     let games_done = Arc::new(AtomicU32::new(0));
     let entries_total = Arc::new(AtomicU64::new(0));
     let start = std::time::Instant::now();
 
-    match &seed_parsed {
-        Some((sc, _cmoves)) => eprintln!(
-            "genbook SEEDED: {} games, soft {} nodes, {} threads, seed={}, candidates={:?} (empty=full-search), explore_plies={}, src=0x28, output: {}",
-            num_games, soft_nodes, threads, sc.fen, sc.cand_moves_uci, sc.explore_plies, output_path
-        ),
-        None => eprintln!(
-            "genbook: {} games, soft {} nodes, {} threads, record plies [0,{}), src=0x28 (selfplay|clrsrc), {}, output: {}",
-            num_games, soft_nodes, threads, RECORD_PLIES,
-            if book.is_some() { "v4 diversity book (variety=2)" } else { "no book — deterministic engine play" },
-            output_path
-        ),
-    }
+    eprintln!(
+        "genbook: {} games, soft {} nodes, {} threads, record plies [0,{}), src=0x28 (selfplay|clrsrc), {}, output: {}",
+        num_games, soft_nodes, threads, RECORD_PLIES,
+        if book.is_some() { "v4 diversity book (variety=2)" } else { "no book — deterministic engine play" },
+        output_path
+    );
 
     let mut handles = Vec::new();
     for thread_id in 0..threads {
@@ -496,7 +308,6 @@ pub fn run_genbook(num_games: u32, soft_nodes: u64, output_path: &str, num_threa
         let games_done = Arc::clone(&games_done);
         let entries_total = Arc::clone(&entries_total);
         let book = book.clone();
-        let seed_cfg = seed_parsed.clone();
         let games_per_thread = num_games / threads;
         let extra = if thread_id < num_games % threads { 1 } else { 0 };
         let my_games = games_per_thread + extra;
@@ -529,10 +340,7 @@ pub fn run_genbook(num_games: u32, soft_nodes: u64, output_path: &str, num_threa
                     info.capture_history.clear();
                 }
 
-                let entries = match &seed_cfg {
-                    Some((sc, cmoves)) => play_game_seeded(&mut info_white, &mut info_black, &mut rng, sc, cmoves, soft_nodes),
-                    None => play_game(&mut info_white, &mut info_black, &mut rng, book.as_deref(), soft_nodes),
-                };
+                let entries = play_game(&mut info_white, &mut info_black, &mut rng, book.as_deref(), soft_nodes);
                 local.extend(entries);
 
                 if (local_game + 1) % 10 == 0 || local_game + 1 == my_games {

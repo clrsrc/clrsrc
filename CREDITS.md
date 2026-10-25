@@ -55,6 +55,34 @@ The single biggest influence on clrsrc.
 - **Benchmark position set** in `src/main.rs` (the `bench` command's FEN list)
   was adopted from Reckless `src/tools/bench.rs` for representative profiling.
 
+### Alexandria — https://github.com/PGG106/Alexandria (GPL-3.0)
+- **Staged move picker** (`src/ordering.rs`) follows Alexandria's
+  `movepicker.cpp` staging (TT move → good captures → killers / counter-move →
+  quiets → bad captures, generated lazily per stage).
+- **Root history** (`src/search.rs`) — a dedicated root-move history table.
+
+### Obsidian — https://github.com/gab8192/Obsidian (GPL-3.0)
+- **History bonus / malus** scale (capped-linear `statBonus` / `statMalus`,
+  `src/ordering.rs`, `src/tune.rs`).
+- **Quiescence futility and SEE pruning** in their reference form, the
+  **two-stage ProbCut** structure, the `improving` derivation, and the
+  convention of storing the *raw* static eval in the TT alongside correction
+  history (`src/search.rs`).
+
+### starzix — https://github.com/zzzzz151/Starzix (GPL-3.0)
+- **Null-move pruning TT gate** (`src/search.rs`): skip NMP when the TT already
+  holds an upper bound below beta.
+
+### Koivisto — https://github.com/Luecx/Koivisto (GPL-3.0)
+- **Finny tables** (per-king-bucket accumulator refresh cache, `src/nnue.rs`)
+  — the technique originated with Finn Eggers in Koivisto and is used across
+  the community under that name.
+
+### Caissa — https://github.com/Witek902/Caissa (MIT) / Ethereal — https://github.com/AndyGrant/Ethereal (GPL-3.0)
+- **Correction history** (pawn-structure / non-pawn eval correction,
+  `src/search.rs`, `src/ordering.rs`) follows the design these engines
+  established; the Viridithas and Obsidian write-ups guided the rebuild.
+
 ---
 
 ## NNUE training

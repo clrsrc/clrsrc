@@ -147,6 +147,19 @@ fn get_legal_moves(pos: &mut Position) -> Vec<Move> {
 }
 
 /// Play a single self-play game, return collected positions.
+/// Buch-Plies-Kappe der Eroeffnungsphase (Default 40). Env-Override CLRSRC_DATAGEN_BOOK_PLIES=<n>
+/// (25.09.2026, nnue_train #362): gezielte Coverage-Buecher aus Partie-Linien (Census-Wendepunkte,
+/// Median 89 Plies) muessen bis zum Blatt-Exit gespielt werden, sonst seedet das Buch nur
+/// Standard-Mittelspiele (bei 40 erfuellten 14/300 Linien den Struktur-Filter).
+fn book_plies_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("CLRSRC_DATAGEN_BOOK_PLIES").ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(40)
+    })
+}
+
 /// Uses separate TTs per color and node-based search.
 fn play_game(
     info_white: &mut SearchInfo,
@@ -168,7 +181,7 @@ fn play_game(
             } else {
                 break;
             }
-            if book_plies >= 40 {
+            if book_plies >= book_plies_cap() {
                 break;
             }
         }
@@ -337,14 +350,16 @@ fn play_game(
         ply_count += 1;
     }
 
-    // Fill in game result — STM-relative (bullet stores/expects result from the side-to-move's
-    // perspective; see bulletformat ChessBoard::new flip for stm==1). game_result is WHITE-relative
-    // (0=black win, 1=draw, 2=white win), so flip it for black-to-move positions. buf[29] = pos.side.
-    // Bug fixed 2026-06-13: previously written unflipped → black-to-move WDL targets were inverted
-    // (empirical decode: result==2 score>0 ratio 97% white-to-move vs 4.8% black-to-move). See Fact #61.
+    // Fill in game result — STM-relative, matching the score frame (buf[24..26]).
+    // game_result is white-relative (2=white win). The score is written from the
+    // STM perspective, so for black-to-move records the result must be flipped;
+    // otherwise score and result sit in opposite frames and the WDL blend in the
+    // trainer (blend*result + (1-blend)*score) trains against itself on half the
+    // corpus. This is Fact #61 — the June repack fixed the existing corpus, but
+    // the fix never landed here, so every post-June datagen run reintroduced it
+    // (cov_r2, cov_r3). buf[29] is stm: 0=white, 1=black (types.rs:70-71).
     for entry in &mut game_entries {
-        let stm_is_white = entry[29] == 0;
-        entry[26] = if stm_is_white { game_result } else { 2 - game_result };
+        entry[26] = if entry[29] == 0 { game_result } else { 2 - game_result };
     }
 
     game_entries
@@ -377,6 +392,10 @@ pub fn run_datagen(num_games: u32, soft_nodes: u64, output_path: &str, num_threa
         "datagen: {} games, soft {} / hard {} nodes, {} threads, {}, output: {}",
         num_games, soft_nodes, HARD_NODE_LIMIT, threads, book_info, output_path
     );
+    if book.is_some() {
+        let env_set = std::env::var("CLRSRC_DATAGEN_BOOK_PLIES").is_ok();
+        eprintln!("datagen: book plies cap = {}{}", book_plies_cap(), if env_set { " (env)" } else { "" });
+    }
     eprintln!(
         "datagen: draw adj |score|<={} for {} plies (after ply {}), noisy filtering ON, separate TTs",
         DRAW_ADJ_SCORE, DRAW_ADJ_COUNT, DRAW_ADJ_MIN_PLY
@@ -406,9 +425,33 @@ pub fn run_datagen(num_games: u32, soft_nodes: u64, output_path: &str, num_threa
 
             // Load NNUE: try current dir, then next to executable
             let mut nnue_found = false;
+            // Env-Override (25.09.2026, gezielte Coverage-Runden mit dem LIVE-Netz):
+            // CLRSRC_DATAGEN_NNUE=<pfad> laedt genau dieses Netz (jedes Format, das Nnue::load
+            // kennt, inkl. CLRU1 mit u-Kopf); CLRSRC_DATAGEN_STMCOH=1 setzt StmCoherent +
+            // URiskFixedFormula wie live (ohne die Flags spielt ein stmcoh-Netz mit Legacy-
+            // Kodierung = Eval-Mismatch). Ohne Env: unveraenderte Namensliste unten.
+            if let Ok(env_path) = std::env::var("CLRSRC_DATAGEN_NNUE") {
+                let stmcoh = std::env::var("CLRSRC_DATAGEN_STMCOH").map(|v| v == "1").unwrap_or(false);
+                for info in [&mut info_white, &mut info_black] {
+                    if let Err(e) = info.nnue.load(&env_path) {
+                        panic!("datagen: CLRSRC_DATAGEN_NNUE={} nicht ladbar: {}", env_path, e);
+                    }
+                    info.nnue.set_stm_coherent(stmcoh);
+                    info.nnue.set_urisk_fixed_formula(stmcoh);
+                }
+                if thread_id == 0 {
+                    eprintln!("datagen: loading NNUE from {} (env, StmCoherent={} URiskFixedFormula={})",
+                        env_path, stmcoh, stmcoh);
+                }
+                nnue_found = true;
+            }
             let exe_dir = std::env::current_exe().ok()
                 .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-            for name in &["clrsrc_v32_seed_b.nnue", "clrsrc_v16_kb4.nnue", "clrsrc_v11.nnue", "clrsrc.nnue"] {
+            // KB16-Champion zuerst: das Binary erwartet die Arch des einkompilierten
+            // Defaults; ein KB4-Netz in einem KB16-Build panict im Loader (Index-OOB,
+            // headerlose Autodetektion ohne Guard — Vorfall 08.07 Coverage-R2).
+            for name in &["clrsrc_kb16_seed_c.nnue", "clrsrc_v16_kb4.nnue", "clrsrc_v11.nnue", "clrsrc.nnue"] {
+                if nnue_found { break; }
                 let candidates: Vec<std::path::PathBuf> = {
                     let mut v = vec![std::path::PathBuf::from(name)];
                     if let Some(ref dir) = exe_dir {
@@ -423,11 +466,26 @@ pub fn run_datagen(num_games: u32, soft_nodes: u64, output_path: &str, num_threa
                 for path in &candidates {
                     if path.exists() {
                         let ps = path.to_string_lossy().to_string();
+                        // Load-Fehler (z.B. Bucket-Mismatch-Guard) NICHT verschlucken:
+                        // dieser Kandidat wird uebersprungen, die Kette faellt weiter.
+                        match info_white.nnue.load(&ps) {
+                            Ok(()) => {}
+                            Err(e) => {
+                                if thread_id == 0 {
+                                    eprintln!("datagen: skipping {} ({})", ps, e);
+                                }
+                                continue;
+                            }
+                        }
+                        if let Err(e) = info_black.nnue.load(&ps) {
+                            if thread_id == 0 {
+                                eprintln!("datagen: skipping {} ({})", ps, e);
+                            }
+                            continue;
+                        }
                         if thread_id == 0 {
                             eprintln!("datagen: loading NNUE from {}", ps);
                         }
-                        let _ = info_white.nnue.load(&ps);
-                        let _ = info_black.nnue.load(&ps);
                         nnue_found = true;
                         break;
                     }
@@ -473,10 +531,8 @@ pub fn run_datagen(num_games: u32, soft_nodes: u64, output_path: &str, num_threa
                     local_buf.extend_from_slice(entry);
                 }
 
-                // Flush to shared writer every game — minimises buffered-data loss on
-                // crash/reboot for slow single-producer datagen (1M soft_nodes). Lock
-                // overhead per game is negligible vs multi-second searches.
-                if local_buf.len() >= 32 {
+                // Flush to shared writer every 10 games (200K nodes = slow games)
+                if (local_game + 1) % 10 == 0 || local_game + 1 == my_games {
                     if !local_buf.is_empty() {
                         let mut w = writer.lock().unwrap();
                         w.write_all(&local_buf).expect("Failed to write");

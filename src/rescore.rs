@@ -13,28 +13,18 @@ use crate::types::*;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const DEFAULT_SF_PATH: &str = "stockfish";
 const DEFAULT_NODES: u64 = 25_000;
 const DEFAULT_THREADS: u32 = 4;
-const CHECKPOINT_INTERVAL_SECS: u64 = 20; // small WUs: short checkpoint, cheap on append (was 60)
-const EVAL_TIMEOUT_SECS: u64 = 10;        // per-position SF watchdog: kill+restart+skip on hang
-
-/// Decrements a live-worker counter on drop (any exit path: return/break). Lets the
-/// checkpoint thread terminate even when every worker bails without progress (e.g. SF
-/// init failure) — previously that path panic-aborted, so the hang never surfaced.
-struct ActiveGuard<'a>(&'a AtomicUsize);
-impl Drop for ActiveGuard<'_> {
-    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
-}
+const CHECKPOINT_INTERVAL_SECS: u64 = 60; // save progress every 60 seconds
 
 // ---- FEN reconstruction from 32-byte Bullet entry ----
 
 /// Unpack a 32-byte entry into a FEN string.
 /// Returns (fen, original_score, result).
-fn unpack_to_fen(buf: &[u8; 32]) -> (String, i16, u8) {
+pub(crate) fn unpack_to_fen(buf: &[u8; 32]) -> (String, i16, u8) {
     let occ = u64::from_le_bytes(buf[0..8].try_into().unwrap());
     let pcs = &buf[8..24];
     let score = i16::from_le_bytes(buf[24..26].try_into().unwrap());
@@ -110,101 +100,70 @@ fn unpack_to_fen(buf: &[u8; 32]) -> (String, i16, u8) {
     (fen, score, result)
 }
 
-// ---- Stockfish UCI process (crash-isolated, per-eval timeout) ----
-//
-// A dedicated reader thread pumps SF stdout lines into a channel; the worker reads
-// with `recv_timeout`. This makes both failure modes recoverable WITHOUT panicking
-// (critical under `panic = "abort"`): a crashed SF closes the channel (-> Dead), a
-// hung SF trips the deadline (-> Timeout). The worker kills+restarts SF and skips
-// the offending position instead of aborting the whole run.
-
-enum SfErr { Timeout, Dead }
+// ---- Stockfish UCI process ----
 
 struct SfProcess {
     child: Child,
     stdin: BufWriter<std::process::ChildStdin>,
-    rx: Receiver<String>,
-    reader: Option<std::thread::JoinHandle<()>>,
+    stdout: BufReader<std::process::ChildStdout>,
+    line_buf: String,
 }
 
 impl SfProcess {
-    fn new(sf_path: &str) -> Result<Self, String> {
+    fn new(sf_path: &str) -> Self {
         let mut child = Command::new(sf_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("Failed to start Stockfish at {}: {}", sf_path, e))?;
+            .unwrap_or_else(|e| panic!("Failed to start Stockfish at {}: {}", sf_path, e));
 
         let stdin = BufWriter::new(child.stdin.take().unwrap());
-        let stdout = child.stdout.take().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
 
-        // Reader thread: stdout lines -> channel. Exits on EOF/err or when the
-        // receiver is dropped. Never panics (read errors just end the thread).
-        let reader = std::thread::spawn(move || {
-            let mut br = BufReader::new(stdout);
-            let mut line = String::with_capacity(256);
-            loop {
-                line.clear();
-                match br.read_line(&mut line) {
-                    Ok(0) => break,                      // EOF: SF exited
-                    Ok(_) => {
-                        if tx.send(line.trim_end().to_string()).is_err() {
-                            break;                       // receiver gone
-                        }
-                    }
-                    Err(_) => break,                     // read error: SF crashed
-                }
-            }
-        });
+        let mut sf = SfProcess { child, stdin, stdout, line_buf: String::with_capacity(256) };
 
-        let mut sf = SfProcess { child, stdin, rx, reader: Some(reader) };
+        // Initialize UCI
+        sf.send("uci");
+        sf.wait_for("uciok");
+        sf.send("setoption name Hash value 16");
+        sf.send("setoption name Threads value 1");
+        sf.send("isready");
+        sf.wait_for("readyok");
 
-        // Handshake with a generous startup timeout.
-        sf.send("uci").map_err(|_| "SF stdin closed during init".to_string())?;
-        sf.wait_for("uciok", Duration::from_secs(10)).map_err(|_| "SF: no uciok".to_string())?;
-        let _ = sf.send("setoption name Hash value 16");
-        let _ = sf.send("setoption name Threads value 1");
-        sf.send("isready").map_err(|_| "SF stdin closed during init".to_string())?;
-        sf.wait_for("readyok", Duration::from_secs(10)).map_err(|_| "SF: no readyok".to_string())?;
-        Ok(sf)
+        sf
     }
 
-    fn send(&mut self, cmd: &str) -> Result<(), ()> {
-        writeln!(self.stdin, "{}", cmd).map_err(|_| ())?;
-        self.stdin.flush().map_err(|_| ())
+    fn send(&mut self, cmd: &str) {
+        writeln!(self.stdin, "{}", cmd).unwrap();
+        self.stdin.flush().unwrap();
     }
 
-    fn wait_for(&mut self, token: &str, timeout: Duration) -> Result<(), ()> {
-        let deadline = Instant::now() + timeout;
+    fn read_line(&mut self) -> &str {
+        self.line_buf.clear();
+        self.stdout.read_line(&mut self.line_buf).unwrap();
+        self.line_buf.trim_end()
+    }
+
+    fn wait_for(&mut self, token: &str) {
         loop {
-            let now = Instant::now();
-            if now >= deadline { return Err(()); }
-            match self.rx.recv_timeout(deadline - now) {
-                Ok(line) => { if line.starts_with(token) { return Ok(()); } }
-                Err(_) => return Err(()),
+            let line = self.read_line().to_string();
+            if line.starts_with(token) {
+                break;
             }
         }
     }
 
-    /// Evaluate a position. Returns score (cp, STM-relative) or SfErr on timeout/crash.
-    fn eval(&mut self, fen: &str, nodes: u64, timeout: Duration) -> Result<i16, SfErr> {
-        self.send(&format!("position fen {}", fen)).map_err(|_| SfErr::Dead)?;
-        self.send(&format!("go nodes {}", nodes)).map_err(|_| SfErr::Dead)?;
+    /// Evaluate a position. Returns score in centipawns from STM perspective.
+    fn eval(&mut self, fen: &str, nodes: u64) -> i16 {
+        self.send(&format!("position fen {}", fen));
+        self.send(&format!("go nodes {}", nodes));
 
-        let deadline = Instant::now() + timeout;
         let mut last_score: i32 = 0;
         loop {
-            let now = Instant::now();
-            if now >= deadline { return Err(SfErr::Timeout); }
-            let line = match self.rx.recv_timeout(deadline - now) {
-                Ok(l) => l,
-                Err(RecvTimeoutError::Timeout) => return Err(SfErr::Timeout),
-                Err(RecvTimeoutError::Disconnected) => return Err(SfErr::Dead),
-            };
+            let line = self.read_line().to_string();
             if line.starts_with("bestmove") {
-                return Ok(last_score.clamp(-32000, 32000) as i16);
+                break;
             }
             // Parse "info ... score cp X ..." or "info ... score mate X ..."
             if let Some(idx) = line.find("score cp ") {
@@ -219,10 +178,8 @@ impl SfProcess {
                 }
             }
         }
-    }
 
-    fn kill(&mut self) {
-        let _ = self.child.kill();
+        last_score.clamp(-32000, 32000) as i16
     }
 }
 
@@ -230,12 +187,7 @@ impl Drop for SfProcess {
     fn drop(&mut self) {
         let _ = writeln!(self.stdin, "quit");
         let _ = self.stdin.flush();
-        // Ensure the child is gone so the reader thread hits EOF and can be joined.
-        let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Some(h) = self.reader.take() {
-            let _ = h.join();
-        }
     }
 }
 
@@ -293,6 +245,9 @@ pub fn run_tb(args: &[String]) {
         };
         match crate::tablebase::probe_wdl(&pos) {
             Some(wdl) => {
+                // probe_wdl returns a WDL_* class (win/loss = +-2); with the 50-move rule off
+                // (set above) only win/draw/loss occur — reduce to the sign.
+                let wdl = wdl.signum();
                 let score = (wdl as i16) * win_score; // -win_score / 0 / +win_score (STM)
                 let sb = score.to_le_bytes();
                 out[off + 24] = sb[0];
@@ -319,42 +274,6 @@ pub fn run_tb(args: &[String]) {
     println!("  Output:        {} ({} positions, identical layout)", output, total);
 }
 
-// ---- Endgame subset filter: keep only positions with <= max_pieces (for endgame weighting) ----
-// Usage: clrsrc egfilter <input.bin> <output.bin> [max_pieces=6]
-// No tablebase needed — piece count comes straight from the occupancy bitboard. Produces the
-// endgame slice that gets TB-relabelled (`tbrescore`) and oversampled into the training mix (lever 1).
-pub fn run_egfilter(args: &[String]) {
-    let input = args.get(0).expect("Usage: clrsrc egfilter <input.bin> <output.bin> [max_pieces=6]");
-    let output = args.get(1).expect("Usage: clrsrc egfilter <input.bin> <output.bin> [max_pieces=6]");
-    let max_pieces: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(6);
-    // Optional 4th arg "above" inverts the gate: keep positions with > max_pieces
-    // (the non-endgame complement). Default "below" keeps <= max_pieces.
-    let above = args.get(3).map(|s| s.as_str()) == Some("above");
-
-    let data = std::fs::read(input).unwrap_or_else(|e| panic!("Failed to read {}: {}", input, e));
-    if data.len() % 32 != 0 {
-        panic!("Input file size {} is not a multiple of 32", data.len());
-    }
-    let total = data.len() / 32;
-    let mut out: Vec<u8> = Vec::new();
-    let mut kept = 0u64;
-    for i in 0..total {
-        let off = i * 32;
-        let entry = &data[off..off + 32];
-        if entry.iter().all(|&b| b == 0) { continue; }
-        let occ = u64::from_le_bytes(entry[0..8].try_into().unwrap());
-        let n = occ.count_ones();
-        let keep = if above { n > max_pieces } else { n <= max_pieces };
-        if keep {
-            out.extend_from_slice(entry);
-            kept += 1;
-        }
-    }
-    std::fs::write(output, &out).unwrap_or_else(|e| panic!("Failed to write {}: {}", output, e));
-    println!("egfilter: {} / {} positions ({} {} pieces) kept -> {} ({:.1}%)",
-        kept, total, if above { ">" } else { "<=" }, max_pieces, output, kept as f64 / total.max(1) as f64 * 100.0);
-}
-
 // ---- Main rescoring pipeline with resume support ----
 
 pub fn run(args: &[String]) {
@@ -371,22 +290,13 @@ pub fn run(args: &[String]) {
         panic!("Input file size {} is not a multiple of 32", data.len());
     }
 
-    // Check for existing output (resume support).
-    // Fix #1 (self-healing): append is NOT atomic — a crash/disk-full mid-`write_all`
-    // can leave a dangling sub-entry, making the size not a multiple of 32. Instead of
-    // demanding a manual delete (= whole-WU loss), truncate the partial tail to the last
-    // 32-byte boundary and resume. Loss is bounded to the single in-flight position.
+    // Check for existing output (resume support)
     let already_done = if std::path::Path::new(output).exists() {
         let out_size = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
-        let valid = out_size - (out_size % 32);
+        let done = (out_size / 32) as usize;
         if out_size % 32 != 0 {
-            eprintln!("  [recover] {} size {} not a multiple of 32 — truncating to {} ({} complete positions) and resuming",
-                output, out_size, valid, valid / 32);
-            std::fs::OpenOptions::new().write(true).open(output)
-                .and_then(|f| f.set_len(valid))
-                .unwrap_or_else(|e| panic!("Failed to truncate {} to {}: {}", output, valid, e));
+            panic!("Output file {} has invalid size {} (not a multiple of 32). Delete it to restart.", output, out_size);
         }
-        let done = (valid / 32) as usize;
         if done >= total_entries {
             println!("Output {} already complete ({} positions). Nothing to do.", output, done);
             return;
@@ -415,8 +325,6 @@ pub fn run(args: &[String]) {
     let next_work = AtomicUsize::new(0);
     let done_flags: Vec<AtomicBool> = (0..remaining).map(|_| AtomicBool::new(false)).collect();
     let done_count = &AtomicU64::new(0);
-    let skipped = &AtomicU64::new(0); // positions kept at original score after SF hang/crash
-    let active = &AtomicUsize::new(threads as usize); // live workers; 0 => checkpoint thread can stop
     let stop = &AtomicBool::new(false);
     let start = Instant::now();
 
@@ -440,18 +348,11 @@ pub fn run(args: &[String]) {
             let next_ref = &next_work;
             let flags_ref = &done_flags;
             let done_ref = done_count;
-            let skip_ref = skipped;
-            let active_ref = active;
             let stop_ref = stop;
             let sptr = &shared_ptr;
 
             s.spawn(move || {
-                let _active = ActiveGuard(active_ref); // decrement live-worker count on any exit
-                let timeout = Duration::from_secs(EVAL_TIMEOUT_SECS);
-                let mut sf = match SfProcess::new(sf_path) {
-                    Ok(s) => s,
-                    Err(e) => { eprintln!("\n  [worker] SF init failed: {} — worker exiting (resume will retry)", e); return; }
-                };
+                let mut sf = SfProcess::new(sf_path);
 
                 loop {
                     if stop_ref.load(Ordering::Relaxed) {
@@ -475,36 +376,14 @@ pub fn run(args: &[String]) {
                     }
 
                     let (fen, _old_score, _result) = unpack_to_fen(entry);
+                    let new_score = sf.eval(&fen, nodes);
 
-                    // Fix #3/#4: crash-isolated, timeout-bounded eval. On SF hang/crash,
-                    // kill+restart SF and retry once; on persistent failure, SKIP — the
-                    // position keeps its ORIGINAL score (result_buf is a copy of the input),
-                    // so a poison FEN degrades one label instead of aborting the run.
-                    let mut new_score: Option<i16> = None;
-                    let mut attempts = 0u32;
-                    loop {
-                        match sf.eval(&fen, nodes, timeout) {
-                            Ok(sc) => { new_score = Some(sc); break; }
-                            Err(_) => {
-                                attempts += 1;
-                                sf.kill();
-                                match SfProcess::new(sf_path) {
-                                    Ok(ns) => sf = ns,
-                                    Err(_) => { skip_ref.fetch_add(1, Ordering::Relaxed); break; }
-                                }
-                                if attempts >= 2 { skip_ref.fetch_add(1, Ordering::Relaxed); break; }
-                            }
-                        }
-                    }
-
-                    // Write new score into result buffer (skip => keep original score)
-                    if let Some(sc) = new_score {
-                        unsafe {
-                            let ptr = sptr.0.add(i * 32 + 24);
-                            let score_bytes = sc.to_le_bytes();
-                            *ptr = score_bytes[0];
-                            *ptr.add(1) = score_bytes[1];
-                        }
+                    // Write new score into result buffer
+                    unsafe {
+                        let ptr = sptr.0.add(i * 32 + 24);
+                        let score_bytes = new_score.to_le_bytes();
+                        *ptr = score_bytes[0];
+                        *ptr.add(1) = score_bytes[1];
                     }
 
                     flags_ref[i].store(true, Ordering::Release);
@@ -530,7 +409,6 @@ pub fn run(args: &[String]) {
         let flushed_ref = &flushed;
         let stop_ref = stop;
         let done_ref2 = done_count;
-        let active_ref2 = active;
         let sptr = &shared_ptr;
 
         s.spawn(move || {
@@ -540,11 +418,9 @@ pub fn run(args: &[String]) {
                 std::thread::sleep(std::time::Duration::from_secs(5));
 
                 let all_done = done_ref2.load(Ordering::Relaxed) as usize >= remaining;
-                let workers_done = active_ref2.load(Ordering::Relaxed) == 0; // every worker exited
                 let should_checkpoint = last_checkpoint.elapsed().as_secs() >= CHECKPOINT_INTERVAL_SECS
                     || stop_ref.load(Ordering::Relaxed)
-                    || all_done
-                    || workers_done;
+                    || all_done;
 
                 if !should_checkpoint {
                     continue;
@@ -579,7 +455,7 @@ pub fn run(args: &[String]) {
                     last_checkpoint = Instant::now();
                 }
 
-                if all_done || workers_done || stop_ref.load(Ordering::Relaxed) {
+                if all_done || stop_ref.load(Ordering::Relaxed) {
                     break;
                 }
             }
@@ -614,12 +490,8 @@ pub fn run(args: &[String]) {
     let elapsed = start.elapsed();
     let rate = if elapsed.as_secs_f64() > 0.0 { completed as f64 / elapsed.as_secs_f64() } else { 0.0 };
 
-    let skip_n = skipped.load(Ordering::Relaxed);
     eprintln!();
     println!("  Completed: {} positions in {:.1}s ({:.0} pos/s)", completed, elapsed.as_secs_f64(), rate);
-    if skip_n > 0 {
-        println!("  Skipped:   {} positions kept at original score (SF hang/crash)", skip_n);
-    }
     println!("  Saved:     {}/{} total ({:.1}%)",
         total_saved, total_entries,
         total_saved as f64 / total_entries as f64 * 100.0);

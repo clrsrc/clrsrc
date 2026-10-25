@@ -22,7 +22,7 @@ pub fn uci_loop() {
     let mut num_threads: usize = 1;
     let mut info = SearchInfo::new(Arc::clone(&tt));
     // Self-contained default: load the embedded NNUE so a bare binary plays with
-    // NNUE eval out-of-the-box (CCRL / no EvalFile). A later `setoption EvalFile`
+    // NNUE eval out-of-the-box (no EvalFile). A later `setoption EvalFile`
     // overrides this (e.g. for SPRT net-swaps).
     let _ = info.nnue.load_embedded();
     let mut game_ply: u32 = 0;
@@ -35,6 +35,7 @@ pub fn uci_loop() {
     let mut exp: Option<ExpBook> = None;
     let mut play_from_exp = false;
     let mut book_variety: u8 = 0;
+    let mut opp_band: i8 = crate::book::BAND_EQUAL; // UCI OppBand (Rating-Band-Repertoire)
     // Experience-learning write path (opt-in via LearnDuringPlay; all default off → frozen behavior).
     let mut learn = false;
     let mut exp_min_depth: i32 = 16;
@@ -52,6 +53,18 @@ pub fn uci_loop() {
 
     // Search thread handle for ponder support
     let mut search_handle: Option<thread::JoinHandle<(Move, SearchInfo, i32)>> = None;
+    // Last `position` command (owned tokens) + pending `ucinewgame`, replayed onto the real
+    // SearchInfo at the next `go`. Between bestmove and the next `go` the search thread still
+    // owns the real SearchInfo; `position`/`ucinewgame` write onto the placeholder, which
+    // `info = ret_info` in `go` discards. Without the replay the repetition history
+    // (hash_history/game_history_len) stayed frozen at the FIRST `go` of the process: every
+    // later search saw none of the game's positions, so 3-fold repetitions against the game
+    // history went undetected (17.10.2026: 73 of 414 draws in a 10+0.1 match were perpetual
+    // checks/shuffles with the stronger side at +1..+21; cold probes with history were correct,
+    // the second `go` of a process was not). Embedded/datagen paths rebuild the history per
+    // search and were never affected.
+    let mut last_position: Option<Vec<String>> = None;
+    let mut newgame_pending = false;
 
     for line in stdin.lock().lines() {
         let line = match line {
@@ -75,6 +88,9 @@ pub fn uci_loop() {
                 println!("option name Hash type spin default 64 min 1 max 65536");
                 println!("option name Threads type spin default 1 min 1 max 256");
                 println!("option name EvalFile type string default <empty>");
+                println!("option name StmCoherent type check default true");
+                println!("option name TrainFaithful type check default false");
+                println!("option name URiskFixedFormula type check default true");
                 println!("option name OwnBook type check default false");
                 println!("option name BestBookMove type check default true");
                 println!("option name BookFile type string default <empty>");
@@ -89,13 +105,24 @@ pub fn uci_loop() {
                 println!("option name Syzygy50MoveRule type check default true");
                 println!("option name Ponder type check default true");
                 println!("option name LongTimeNMP type check default false");
-                // TM-Trigger 2: Konvertierungs-Floor (default AN, SPRT-validiert).
+                println!("option name URiskExtension type check default true");
+                println!("option name URiskThreshold type spin default 75 min 50 max 99");
+                println!("option name URiskExtend type spin default 50 min 0 max 200");
+                println!("option name URiskMinPly type spin default 16 min 0 max 60");
+                println!("option name URiskLog type check default false");
+                println!("option name URiskModeTwoStage type check default false");
+                println!("option name URiskVThreshold type spin default 93 min 50 max 99");
                 println!("option name ConvFloor type check default true");
                 println!("option name ConvThreshold type spin default 200 min 100 max 1000");
+                println!("option name Contempt type spin default 0 min 0 max 200");
+                println!("option name OppBand type spin default 0 min -1 max 1");
                 println!("option name ConvExtend type spin default 50 min 0 max 200");
                 println!("option name ConvMaxPieces type spin default 16 min 5 max 32");
                 println!("option name ConvMinRemaining type spin default 5000 min 0 max 60000");
                 println!("option name ConvLog type check default false");
+                println!("option name BotTiming type spin default 0 min 0 max 2");
+                println!("option name BotMoveOverhead type spin default 100 min 0 max 5000");
+                println!("option name BotClockReserve type spin default 0 min 0 max 60000");
                 // Only show tuning options if requested (avoid GUI clutter)
                 // GUIs can still set them without seeing them
                 for p in tune::all_params() {
@@ -104,7 +131,7 @@ pub fn uci_loop() {
                 println!("uciok");
             }
             "setoption" => {
-                cmd_setoption(&tokens, &mut info, &mut tt, &mut num_threads, &mut own_book, &mut best_book_move, &mut book, &mut exp, &mut play_from_exp, &mut book_variety, &mut learn, &mut exp_min_depth, &mut exp_path);
+                cmd_setoption(&tokens, &mut info, &mut tt, &mut num_threads, &mut own_book, &mut best_book_move, &mut book, &mut exp, &mut play_from_exp, &mut book_variety, &mut opp_band, &mut learn, &mut exp_min_depth, &mut exp_path);
             }
             "isready" => {
                 println!("readyok");
@@ -112,20 +139,17 @@ pub fn uci_loop() {
             "ucinewgame" => {
                 pos = Position::startpos();
                 tt.clear();
-                info.history.clear();
-                info.killers.clear();
-                info.counter_moves.clear();
-                info.cont_history.clear();
-                info.cont_history_2.clear();
-                info.capture_history.clear();
-                info.correction_history.clear();
-                info.hash_history.clear();
-                info.game_history_len = 0;
+                clear_game_state(&mut info);
                 game_ply = 0;
+                // The clears above may have hit the placeholder (search thread not yet
+                // joined) -- redo them on the real SearchInfo at the next `go`.
+                newgame_pending = true;
+                last_position = None;
             }
             "position" => {
                 game_ply = cmd_position(&tokens, &mut pos, &mut info.hash_history);
                 info.game_history_len = info.hash_history.len();
+                last_position = Some(tokens.iter().map(|t| t.to_string()).collect());
             }
             "go" => {
                 // Wait for any previous search to finish.
@@ -146,9 +170,45 @@ pub fn uci_loop() {
                         eprintln!("info string WARNING: search thread panicked; NNUE preserved, search state reset");
                     }
                 }
+                // Replay `ucinewgame`/`position` onto the real SearchInfo (see `last_position`
+                // above). Idempotent when no join happened (first `go`): cmd_position rebuilds
+                // the identical pos + history from the same tokens.
+                if newgame_pending {
+                    clear_game_state(&mut info);
+                    newgame_pending = false;
+                }
+                if let Some(ref lp) = last_position {
+                    let lp_tokens: Vec<&str> = lp.iter().map(|t| t.as_str()).collect();
+                    game_ply = cmd_position(&lp_tokens, &mut pos, &mut info.hash_history);
+                    info.game_history_len = info.hash_history.len();
+                }
 
                 // Parse go parameters
-                let (tc, mut is_ponder) = parse_go(&tokens);
+                let (tc, mut is_ponder, searchmoves_raw) = parse_go(&tokens);
+                // `searchmoves`: keep only moves that are legal in the current position; an
+                // empty result (typo / illegal) falls back to a normal full-width search.
+                let root_moves: Vec<Move> = if searchmoves_raw.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut v: Vec<Move> = Vec::new();
+                    for s in &searchmoves_raw {
+                        // parse_uci_move only returns moves that are legal here.
+                        match pos.parse_uci_move(s) {
+                            Some(m) => { if !v.contains(&m) { v.push(m); } }
+                            None => eprintln!("info string searchmoves: ignoring illegal/unknown move {}", s),
+                        }
+                    }
+                    if v.is_empty() {
+                        eprintln!("info string searchmoves: no legal moves given, searching all");
+                    } else {
+                        let list: Vec<String> = v.iter().map(|m| m.to_uci()).collect();
+                        eprintln!("info string searchmoves: {}", list.join(" "));
+                    }
+                    v
+                };
+                // Always (re)assign: `info` here is the returned search-thread info, which
+                // still carries the previous go's restriction.
+                info.root_moves = root_moves;
                 // Bug D fix (2026-05-16): honor `setoption name Ponder value false` —
                 // if pondering disabled by GUI, treat `go ponder` as a normal `go` so the
                 // PONDERING atomic never gets set and time.rs hard-cap stays effective.
@@ -158,27 +218,43 @@ pub fn uci_loop() {
                 }
                 let is_white = pos.side == crate::types::WHITE;
 
-                // Book probe (not during ponder): try the JBK2 experience book first
-                // (richer: WDL-filtered), then fall back to the Polyglot book.
-                if !is_ponder && !tc.infinite && tc.depth == 0 {
+                // Book probe (not during ponder, not under searchmoves): try the JBK2 experience
+                // book first (richer: WDL-filtered), then fall back to the Polyglot book.
+                // Wiederholungs-Guard (21.10.2026, bot #506 (3)): Stellung schon in der Partiehistorie oder
+                // Buchzug wiederholt eine Stellung -> Suche statt Buch (Contempt/Remiswert). Wie lib.rs.
+                let book_window = !is_ponder && !tc.infinite && tc.depth == 0 && info.root_moves.is_empty();
+                let in_repetition = crate::book::position_seen_before(&pos, &info.hash_history);
+                if book_window && in_repetition {
+                    println!("info string position already seen in game; skipping book");
+                }
+                if book_window && !in_repetition {
+                    let mut book_move_repeats = false;
                     if play_from_exp {
                         if let Some(ref eb) = exp {
                             // Advancing counter mixed with the position hash → good variety even
                             // when the wall-clock seed has coarse granularity.
                             exp_rng = exp_rng.wrapping_add(0x9E3779B97F4A7C15);
                             let rng_val = exp_rng ^ pos.hash;
-                            if let Some(exp_move) = eb.probe_best(&mut pos, book_variety, rng_val) {
-                                println!("bestmove {}", exp_move);
-                                continue;
+                            if let Some(exp_move) = eb.probe_best(&mut pos, book_variety, rng_val, opp_band) {
+                                if crate::book::move_repeats_position(&mut pos, exp_move, &info.hash_history) {
+                                    println!("info string book move {} would repeat a position; searching instead", exp_move);
+                                    book_move_repeats = true;
+                                } else {
+                                    println!("bestmove {}", exp_move);
+                                    continue;
+                                }
                             }
                         }
                     }
-                    if own_book {
+                    if own_book && !book_move_repeats {
                         if let Some(ref bk) = book {
                             let rng_val = pos.hash ^ (game_ply as u64 * 6364136223846793005);
                             if let Some(book_move) = bk.probe(&mut pos, rng_val, best_book_move) {
-                                println!("bestmove {}", book_move);
-                                continue;
+                                if !crate::book::move_repeats_position(&mut pos, book_move, &info.hash_history) {
+                                    println!("bestmove {}", book_move);
+                                    continue;
+                                }
+                                println!("info string polyglot move {} would repeat a position; searching instead", book_move);
                             }
                         }
                     }
@@ -227,7 +303,7 @@ pub fn uci_loop() {
                     if thread_info.nnue.is_loaded() {
                         thread_info.nnue.refresh(&search_pos, &mut thread_info.acc_stack[0]);
                     }
-                    let mut tm = TimeManager::new(&search_tc, is_white, game_ply);
+                    let mut tm = TimeManager::for_uci(&search_tc, is_white, game_ply);
 
                     // Spawn Lazy SMP helper threads (N-1 helpers)
                     let mut helpers = Vec::new();
@@ -239,12 +315,14 @@ pub fn uci_loop() {
                         let h_hist_len = thread_info.game_history_len;
                         let h_helper_nodes = Arc::clone(&thread_info.helper_nodes);
                         let h_tb_hits = Arc::clone(&thread_info.tb_hits);
+                        let h_root_moves = thread_info.root_moves.clone();
 
                         helpers.push(thread::spawn(move || {
                             let mut h_pos = Position::from_fen(&h_fen).unwrap();
                             let mut h_info = SearchInfo::new(h_tt);
                             h_info.helper_nodes = h_helper_nodes;
                             h_info.tb_hits = h_tb_hits;
+                            h_info.root_moves = h_root_moves;
                             h_info.nnue = h_nnue;
                             h_info.hash_history = h_history;
                             h_info.game_history_len = h_hist_len;
@@ -384,7 +462,51 @@ pub fn uci_loop() {
                 }
             }
             "eval" => {
-                println!("Eval: {} cp", crate::eval::evaluate(&pos));
+                // `eval` MUSS dasselbe Netz befragen wie die Suche, sonst ist es als
+                // Messinstrument nicht bloss ungenau, sondern irrefuehrend: es lieferte
+                // vorher immer crate::eval::evaluate(), also die klassische handgeschriebene
+                // Bewertung — unabhaengig davon, welche EvalFile geladen war. Zwei
+                // verschiedene Netze ergaben damit identische Zahlen, und eine nicht
+                // existierende EvalFile ebenfalls. Gefunden von nnue_train beim Versuch,
+                // die Skalenfrage statisch statt ueber Such-Probes zu messen (bus_nnue,
+                // 21.07); dort waere ohne die Gegenprobe eine ganze Tabelle entstanden,
+                // die durchweg ein fremdes Altnetz misst.
+                //
+                // Der Pfad spiegelt jetzt search.rs::evaluate_pos: NNUE wenn geladen,
+                // sonst HCE. Die rule50-Skalierung bleibt bewusst aussen vor — sie ist
+                // eine Such-Korrektur gegen den 50-Zug-Zaehler, keine Aussage des Netzes.
+                // Fuer eine Skalenfrage ist die unskalierte Netzausgabe die richtige Zahl;
+                // bei hmc>0 wird der skalierte Wert zusaetzlich ausgewiesen.
+                //
+                // Die Provenienz-Zeile ist Teil des Fixes, nicht Deko: die eigentliche
+                // Falle war nicht der falsche Wert, sondern dass man ihm nicht ansah,
+                // woher er stammt. Vgl. dieselbe Klasse Fehler bei `bench` ohne Netzargument.
+                if info.nnue.is_loaded() {
+                    info.nnue.refresh(&pos, &mut info.acc_stack[0]);
+                    let bucket = crate::nnue::output_bucket_for_occupied(
+                        crate::bitboard::popcount(pos.occupancy()));
+                    let stm_cp = info.nnue.evaluate(&info.acc_stack[0], pos.side, bucket);
+                    let white_cp = if pos.side == WHITE { stm_cp } else { -stm_cp };
+                    println!("info string eval source: NNUE H={} {} buckets={} u-head={} out-bucket={}",
+                             info.nnue.hidden_size(),
+                             if info.nnue.is_bucketed() { "king-bucketed" } else { "flat" },
+                             info.nnue.num_king_buckets(),
+                             if info.nnue.has_u_head() { "yes" } else { "no" },
+                             bucket);
+                    if pos.halfmove_clock > 0 {
+                        let scaled = crate::search::rule50_scale(white_cp, pos.halfmove_clock);
+                        println!("info string eval rule50: hmc={} -> Suche saehe {} cp (statischer Wert unskaliert)",
+                                 pos.halfmove_clock, scaled);
+                    }
+                    println!("info string eval perspective: white-relative (STM-relativ waere {} cp)", stm_cp);
+                    println!("Eval: {} cp", white_cp);
+                } else {
+                    // Laut und unuebersehbar: ein HCE-Wert ist fuer jede Netz-Frage wertlos.
+                    // Lieber eine Warnung, die im Log auffaellt, als eine plausible Zahl.
+                    println!("info string eval source: HCE (KEIN NNUE GELADEN) — dieser Wert misst NICHT das Netz");
+                    println!("info string eval hint: EvalFile per setoption setzen; ein Ladefehler faellt hier sonst nicht auf");
+                    println!("Eval: {} cp", crate::eval::evaluate(&pos));
+                }
             }
             "verify" => {
                 // verify_engine runs real searches over `info`, the global STOP flag, and
@@ -410,7 +532,7 @@ pub fn uci_loop() {
 #[allow(clippy::too_many_arguments)]
 fn cmd_setoption(tokens: &[&str], info: &mut SearchInfo, tt: &mut SharedTT, num_threads: &mut usize,
                  own_book: &mut bool, best_book: &mut bool, book: &mut Option<Book>,
-                 exp: &mut Option<ExpBook>, play_from_exp: &mut bool, book_variety: &mut u8,
+                 exp: &mut Option<ExpBook>, play_from_exp: &mut bool, book_variety: &mut u8, opp_band: &mut i8,
                  learn: &mut bool, exp_min_depth: &mut i32, exp_path: &mut Option<String>) {
     if tokens.len() >= 5 && tokens[1] == "name" {
         let val_idx = tokens.iter().position(|&t| t == "value");
@@ -442,6 +564,32 @@ fn cmd_setoption(tokens: &[&str], info: &mut SearchInfo, tt: &mut SharedTT, num_
                         }
                     }
                 }
+                "stmcoherent" => {
+                    // Arch-gate fuer die STM-kohaerente Kodierung (Default aus). Champion und
+                    // stmcoh-Netz haben dasselbe Binaerformat → der Loader kann sie nicht
+                    // autodetektieren, diese Option schaltet den Pfad explizit. Fuer SPRT wird
+                    // sie nur beim Kandidaten (stmcoh-Netz) gesetzt. Siehe nnue.rs::Nnue.
+                    let val = tokens[vi + 1].to_lowercase();
+                    let on = val == "true" || val == "1";
+                    info.nnue.set_stm_coherent(on);
+                    eprintln!("info string StmCoherent = {}", on);
+                }
+                "trainfaithful" => {
+                    // Trainings-treue Champion-Fuetterung (Default aus): slot1-Bucket nach Zugrecht
+                    // (stm_k) + kein negate. GPU-freier Test des Champion-stm=1-Mismatch (nnue #277/#279).
+                    let val = tokens[vi + 1].to_lowercase();
+                    let on = val == "true" || val == "1";
+                    info.nnue.set_train_faithful(on);
+                    eprintln!("info string TrainFaithful = {}", on);
+                }
+                "uriskfixedformula" => {
+                    // urisk-Risk-Formel-Fix (Default aus = Live-Formel): rank(u)*rank(|v|) statt
+                    // rank(u)*(1-rank(|v|)). Braucht ein Netz mit lut_risk aus der gefixten Formel.
+                    let val = tokens[vi + 1].to_lowercase();
+                    let on = val == "true" || val == "1";
+                    info.nnue.set_urisk_fixed_formula(on);
+                    eprintln!("info string URiskFixedFormula = {}", on);
+                }
                 "ownbook" => {
                     let val = tokens[vi + 1].to_lowercase();
                     *own_book = val == "true" || val == "1";
@@ -451,10 +599,62 @@ fn cmd_setoption(tokens: &[&str], info: &mut SearchInfo, tt: &mut SharedTT, num_
                     let val = tokens[vi + 1].to_lowercase();
                     *best_book = val == "true" || val == "1";
                 }
+                "syzygypath" => {
+                    let path = tokens[vi + 1..].join(" ");
+                    if path != "<empty>" && !path.is_empty() {
+                        crate::tablebase::init(&path);
+                    }
+                }
+                "uriskextension" => {
+                    let val = tokens[vi + 1].to_lowercase();
+                    crate::time::set_urisk_enabled(val == "true" || val == "1");
+                    eprintln!("info string URiskExtension = {}", crate::time::urisk_enabled());
+                }
+                "uriskthreshold" => {
+                    if let Ok(v) = tokens[vi + 1].parse::<u32>() {
+                        crate::time::set_urisk_threshold(v);
+                    }
+                }
+                "uriskextend" => {
+                    if let Ok(v) = tokens[vi + 1].parse::<u32>() {
+                        crate::time::set_urisk_extend(v);
+                    }
+                }
+                "uriskminply" => {
+                    if let Ok(v) = tokens[vi + 1].parse::<u32>() {
+                        crate::time::set_urisk_minply(v);
+                    }
+                }
+                "urisklog" => {
+                    let val = tokens[vi + 1].to_lowercase();
+                    crate::time::set_urisk_log(val == "true" || val == "1");
+                }
+                "uriskmodetwostage" => {
+                    let val = tokens[vi + 1].to_lowercase();
+                    crate::time::set_urisk_mode_twostage(val == "true" || val == "1");
+                    eprintln!("info string URiskModeTwoStage = {}", crate::time::urisk_mode_twostage());
+                }
+                "uriskvthreshold" => {
+                    if let Ok(v) = tokens[vi + 1].parse::<u32>() {
+                        crate::time::set_urisk_vthreshold(v);
+                    }
+                }
                 "convfloor" => {
                     let val = tokens[vi + 1].to_lowercase();
                     crate::time::set_conv_enabled(val == "true" || val == "1");
                     eprintln!("info string ConvFloor = {}", crate::time::conv_enabled());
+                }
+                "contempt" => {
+                    if let Ok(v) = tokens[vi + 1].parse::<i32>() {
+                        crate::search::set_contempt(v.clamp(0, 200));
+                        eprintln!("info string Contempt = {}", crate::search::contempt());
+                    }
+                }
+                "oppband" => {
+                    if let Ok(v) = tokens[vi + 1].parse::<i8>() {
+                        *opp_band = v.clamp(-1, 1);
+                        eprintln!("info string OppBand = {}", *opp_band);
+                    }
                 }
                 "convthreshold" => {
                     if let Ok(v) = tokens[vi + 1].parse::<u32>() {
@@ -480,10 +680,20 @@ fn cmd_setoption(tokens: &[&str], info: &mut SearchInfo, tt: &mut SharedTT, num_
                     let val = tokens[vi + 1].to_lowercase();
                     crate::time::set_conv_log(val == "true" || val == "1");
                 }
-                "syzygypath" => {
-                    let path = tokens[vi + 1..].join(" ");
-                    if path != "<empty>" && !path.is_empty() {
-                        crate::tablebase::init(&path);
+                "bottiming" => {
+                    if let Ok(v) = tokens[vi + 1].parse::<u32>() {
+                        crate::time::set_bot_timing(v);
+                        eprintln!("info string BotTiming = {}", crate::time::bot_timing());
+                    }
+                }
+                "botmoveoverhead" => {
+                    if let Ok(v) = tokens[vi + 1].parse::<u32>() {
+                        crate::time::set_bot_move_overhead(v);
+                    }
+                }
+                "botclockreserve" => {
+                    if let Ok(v) = tokens[vi + 1].parse::<u32>() {
+                        crate::time::set_bot_clock_reserve(v);
                     }
                 }
                 "syzygyprobedepth" => {
@@ -559,12 +769,13 @@ fn cmd_setoption(tokens: &[&str], info: &mut SearchInfo, tt: &mut SharedTT, num_
                     eprintln!("info string Ponder = {}", on);
                 }
                 "longtimenmp" => {
-                    // Hybrid-TC: at TC >= 30+0.3, NMP_DEPTH_DIV=5 confirmed +13.9 ELO LOS 99.6% (2026-05-09).
-                    // At TC 10+0.1 (Match-TC default), NMP_DEPTH_DIV=5 was -4.3 LOS 28.7%.
+                    // Deprecated no-op since 5fbf870 (NMP_DEPTH_DIV default 6 -> 3, SPRT +5,7).
+                    // Historically: true -> 5 (long TC >= 30+0.3, +13.9 Elo vs 6), false -> 6.
+                    // Both hard-coded values are stale now and would silently undo the tuned
+                    // default; use "setoption name NMP_DEPTH_DIV value N" explicitly instead.
                     let val = tokens[vi + 1].to_lowercase();
                     let on = val == "true" || val == "1";
-                    tune::set(&tune::NMP_DEPTH_DIV, if on { 5 } else { 6 });
-                    eprintln!("info string LongTimeNMP = {} (NMP_DEPTH_DIV = {})", on, if on { 5 } else { 6 });
+                    eprintln!("info string LongTimeNMP = {} (deprecated, no-op; NMP_DEPTH_DIV stays {})", on, tune::get(&tune::NMP_DEPTH_DIV));
                 }
                 _ => {
                     // Check tunable parameters
@@ -580,6 +791,19 @@ fn cmd_setoption(tokens: &[&str], info: &mut SearchInfo, tt: &mut SharedTT, num_
             }
         }
     }
+}
+
+/// `ucinewgame`: forget everything learned in the previous game (TT is cleared by the caller).
+fn clear_game_state(info: &mut SearchInfo) {
+    info.history.clear();
+    info.killers.clear();
+    info.counter_moves.clear();
+    info.cont_history.clear();
+    info.cont_history_2.clear();
+    info.capture_history.clear();
+    info.correction_history.clear();
+    info.hash_history.clear();
+    info.game_history_len = 0;
 }
 
 fn cmd_position(tokens: &[&str], pos: &mut Position, hash_history: &mut Vec<u64>) -> u32 {
@@ -627,18 +851,28 @@ fn cmd_position(tokens: &[&str], pos: &mut Position, hash_history: &mut Vec<u64>
     ply_count
 }
 
-/// Parse `go` command tokens into TimeControl + ponder flag
-fn parse_go(tokens: &[&str]) -> (TimeControl, bool) {
+/// Parse `go` command tokens into TimeControl + ponder flag + raw `searchmoves` strings.
+/// `searchmoves` swallows every following token up to the next known `go` keyword.
+fn parse_go(tokens: &[&str]) -> (TimeControl, bool, Vec<String>) {
     let mut tc = TimeControl {
         wtime: 0, btime: 0, winc: 0, binc: 0,
         movestogo: 0, movetime: 0, depth: 0,
         infinite: false, nodes: 0, soft_nodes: 0,
     };
     let mut is_ponder = false;
+    let mut searchmoves: Vec<String> = Vec::new();
+    const GO_KEYWORDS: [&str; 11] = ["wtime", "btime", "winc", "binc", "movestogo", "movetime",
+                                      "depth", "nodes", "infinite", "ponder", "searchmoves"];
 
     let mut i = 1;
     while i < tokens.len() {
         match tokens[i] {
+            "searchmoves" => {
+                while i + 1 < tokens.len() && !GO_KEYWORDS.contains(&tokens[i + 1]) {
+                    i += 1;
+                    searchmoves.push(tokens[i].to_string());
+                }
+            }
             "wtime" => { i += 1; tc.wtime = tokens.get(i).and_then(|s| s.parse().ok()).unwrap_or(0); }
             "btime" => { i += 1; tc.btime = tokens.get(i).and_then(|s| s.parse().ok()).unwrap_or(0); }
             "winc" => { i += 1; tc.winc = tokens.get(i).and_then(|s| s.parse().ok()).unwrap_or(0); }
@@ -658,7 +892,7 @@ fn parse_go(tokens: &[&str]) -> (TimeControl, bool) {
         tc.depth = 10;
     }
 
-    (tc, is_ponder)
+    (tc, is_ponder, searchmoves)
 }
 
 /// Verify engine sanity: test book moves and search on standard positions.

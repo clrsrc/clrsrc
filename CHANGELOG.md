@@ -2,6 +2,110 @@
 
 All notable changes to clrsrc are documented here.
 
+## [1.4.0] - 2026-10-25
+
+The first release since 1.3.0 that ships a **new network**, and the largest search
+update so far. The public binary now matches the engine that plays live on Lichess.
+
+### Added
+- **New embedded network (`clrsrc_d1_stmcoh_u1.clru1`).** Same `768×16 → 1024 → 8`
+  KB16 architecture as before, retrained with a **side-to-move-coherent feature
+  encoding** (black's king bucket is mirrored, the two accumulator streams follow
+  the side to move). It ships as a **CLRU1 container**: the base net plus a small
+  **uncertainty head** (`u`) that is evaluated once per search at the root. The
+  self-contained binary still needs nothing else in its folder.
+- **URisk trouble extension (`URiskExtension`, default on).** When the root position
+  is flagged as high-risk by the uncertainty head (percentile-ranked against the
+  net's held-out distribution), the *soft* time budget is extended; the hard budget
+  is never touched. Tunables: `URiskThreshold`, `URiskExtend`, `URiskMinPly`,
+  `URiskModeTwoStage`, `URiskVThreshold`, `URiskLog`.
+- **Staged move picker** (TT move → good captures → killers/counter → quiets →
+  bad captures) — moves are generated lazily per stage.
+- **Root history** — a dedicated `[colour][from][to]` history for root moves.
+- **Correction history** (pawn-structure and non-pawn, per colour) corrects the static
+  evaluation with the search's own observed error; quiescence stores the *raw* static
+  eval in the TT so the correction is applied exactly once.
+- **Singular extensions rebuilt** in the reference form (they had been disabled in 1.3.0).
+- **Finny tables** — a per-king-bucket accumulator refresh cache, so a king moving
+  across bucket borders no longer costs a full accumulator rebuild.
+- **Lazy SMP in the embedded API** (`EmbeddedConfig::threads`).
+- **`Contempt`** (draw-score contempt, bound to the engine's own game colour; `0` = off)
+  and **`OppBand`** (opening-book repertoire by opponent-strength band; `0` = neutral).
+- **Experience-book improvements:** pool tiering (only entries with a real search depth
+  count as a judgement), an oracle mode for externally scored entries, an absolute WDL
+  floor, and a repetition guard that keeps the book from walking into a repeated
+  position (UCI **and** embedded path).
+- `go searchmoves <m1> <m2> …` is implemented.
+- Diagnostic UCI options `BotTiming` / `BotMoveOverhead` / `BotClockReserve` that
+  reproduce how a bot host hands over the clock (measurement only, default off).
+
+### Changed
+- Null-move pruning: reduction `depth/3` and a TT gate (skip NMP when the TT already
+  holds an upper bound below beta).
+- History bonus/malus is capped-linear instead of `depth²`.
+- Quiescence: generalised futility with best-score backup and SEE-based pruning.
+- ProbCut is two-stage (qsearch verification before the reduced search).
+- The `improving` flag no longer reads a stale sentinel after a check.
+- The passed-pawn extension was removed.
+- Repetition detection follows the Stockfish two-fold rule inside the tree (three-fold
+  against the game history) with a null-move floor.
+- Syzygy probing: memory-mapped tables and a lock-free fast path (~100× cheaper per
+  probe); in-tree probes are 50-move-correct (cursed wins / blessed losses count as
+  draws with a tendency; DTZ is consulted when the clock is running).
+- Tablebase-win scores break ties by material, so the engine converts instead of
+  shuffling inside a won tablebase position.
+- Experience book: the pool cutoff anchors on the deepest evaluation.
+- **Public defaults now equal the live configuration:** `StmCoherent`,
+  `URiskFixedFormula`, `URiskExtension` and `ConvFloor` default to **true** (both in UCI
+  and in `EmbeddedConfig::default()`). The two architecture gates belong to the embedded
+  net — set them to `false` only when you load a net with the classic encoding via
+  `EvalFile`.
+- `bench` without a network path benches the embedded net. New reference node counts:
+  `bench` (depth 11) = **4,608,325**, `bench 13` = **11,723,736**.
+- NNUE loader: hidden sizes up to 2048, CLRU1 containers (format 1 and 2, the latter
+  carrying its own quantisation), an optional 32-king-bucket layout behind the `kb32`
+  cargo feature, and clear errors instead of panics on malformed files.
+
+### Fixed
+- UCI: the game history used for repetition detection is refreshed after **every**
+  `position` command (it had been frozen after the first `go` of a process).
+- Opening-book probe: the book no longer plays into a position the game already
+  repeated.
+- A known tree-search artefact (graph-history interaction) is partially mitigated for
+  near-draw TT cutoffs at depth ≥ 7.
+- Datagen: WDL targets are written side-to-move-relative; `tbrescore` follows the
+  WDL classes of the new probe.
+- The UCI loop runs on a dedicated thread with a large stack; unoptimised (debug)
+  builds had overflowed the 1 MB main-thread stack on Windows at start-up.
+
+### Internal
+- New bit-exactness tests: incremental accumulator chains vs. full refresh (random
+  legal move chains, both encodings), Finny king-march, a UCI repetition-history
+  regression, and an embedded book-repetition guard test; embedded tests run serially
+  (they share process-global state).
+
+## [1.3.0] - 2026-07-16
+
+A search-quality and endgame/mate-correctness release; the embedded network was
+unchanged from 1.2.0.
+
+### Changed
+- Singular extensions disabled (validated in self-play at our time controls).
+- Reworked mate / tablebase-win score banding (Viridithas-style geometry): tablebase
+  wins occupy their own score band; `mate N` is reported only for genuine checkmates.
+- Checkmate takes priority over the 50-move draw when the halfmove counter is exactly 100.
+
+### Added
+- `ConvFloor` (default on) — a conversion-time floor for clearly winning, low-piece
+  endgames (time management only, bench-neutral). Tunable via `ConvThreshold`,
+  `ConvExtend`, `ConvMaxPieces`, `ConvMinRemaining`.
+
+### Fixed
+- NNUE loader guard: a bucket layout that does not match the compiled layout yields a
+  clear error instead of an out-of-bounds panic.
+- Opening-book probe hygiene (pool cutoff anchored on the best evaluated score; empty
+  results return cleanly).
+
 ## [1.2.0] - 2026-06-23
 
 ### Added

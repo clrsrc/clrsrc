@@ -6,7 +6,7 @@ can run clrsrc **in-process**, handing it the host's authoritative wall-clock as
 search deadline, instead of driving it over the UCI subprocess protocol.
 
 The UCI binary is **unchanged**; the embedded path is purely additive. The reference
-consumer is **[LiRu-Bot](https://github.com/liru-bot/liru-bot)** (built with
+consumer is **[LiRu-Bot](https://github.com/clrsrc/liru-bot)** (built with
 `--features embedded`).
 
 ---
@@ -25,7 +25,7 @@ work. If you link it into an **AGPL-3.0** host (as LiRu-Bot does):
 
 When you distribute a binary built against a pinned clrsrc, its Corresponding Source
 is clrsrc at that exact tag/commit — pin the dependency accordingly (e.g.
-`clrsrc = { git = "https://github.com/clrsrc/clrsrc", tag = "v1.1.0" }`).
+`clrsrc = { git = "https://github.com/clrsrc/clrsrc", tag = "v1.4.0" }`).
 
 ---
 
@@ -34,12 +34,16 @@ is clrsrc at that exact tag/commit — pin the dependency accordingly (e.g.
 One-time engine setup. The fields are **1:1 the UCI option keys** of the subprocess
 path (`EvalFile`, `Hash`, `SyzygyPath`, …), so embedded and subprocess configure the
 engine identically. A bare `EmbeddedConfig::default()` is a valid classical-eval,
-bookless engine.
+bookless engine. The embedded path loads the network from `eval_file` (the host
+ships the `.clru1` container next to its binary); the defaults of the architecture
+gates and time-management triggers equal the public UCI defaults, i.e. they match
+the released network.
 
 | Field | Type | Default | UCI option | Notes |
 |-------|------|---------|------------|-------|
 | `eval_file` | `Option<String>` | `None` | `EvalFile` | `None`/empty ⇒ classical eval |
 | `hash_mb` | `usize` | `64` | `Hash` | clamped to `[1, 65536]` |
+| `threads` | `usize` | `1` | `Threads` | Lazy SMP: main thread + `threads-1` helpers |
 | `syzygy_path` | `Option<String>` | `None` | `SyzygyPath` | `;`-separated dirs |
 | `syzygy_probe_limit` | `Option<usize>` | `None` | `SyzygyProbeLimit` | clamped to `min(7)` |
 | `syzygy_probe_depth` | `Option<usize>` | `None` | `SyzygyProbeDepth` | clamped to `[1, 100]` |
@@ -50,6 +54,18 @@ bookless engine.
 | `own_book` | `bool` | `false` | `OwnBook` | probe the Polyglot fallback book |
 | `book_file` | `Option<String>` | `None` | `BookFile` | Polyglot book path |
 | `best_book_move` | `bool` | `true` | `BestBookMove` | best vs weighted-random |
+| `stm_coherent` | `bool` | `true` | `StmCoherent` | feature encoding of the loaded net (`true` for the released net) |
+| `urisk_fixed_formula` | `bool` | `true` | `URiskFixedFormula` | risk formula of the uncertainty head (`true` for the released net) |
+| `urisk_extension` | `bool` | `true` | `URiskExtension` | soft-budget extension on a risky root (inert without a u-head net) |
+| `urisk_threshold` / `urisk_extend` / `urisk_minply` | `Option<u32>` | `None` (75 / 50 / 16) | `URiskThreshold` / `URiskExtend` / `URiskMinPly` | |
+| `urisk_mode_twostage` / `urisk_vthreshold` | `bool` / `Option<u32>` | `false` / `None` (93) | `URiskModeTwoStage` / `URiskVThreshold` | |
+| `conv_floor` | `bool` | `true` | `ConvFloor` | conversion-time floor |
+| `conv_threshold` / `conv_extend` / `conv_maxpieces` / `conv_minremaining` | `Option<u32>` | `None` (200 / 50 / 16 / 5000) | `ConvThreshold` / … | |
+| `contempt` | `i32` | `0` | `Contempt` | draw-score contempt in cp; see `set_contempt_color` for binding it to the game colour |
+| `opp_band` | `i8` | `0` | `OppBand` | experience-book repertoire band (`-1` / `0` / `1`) |
+
+Build the struct with `..Default::default()` so new fields keep their validated
+defaults when you upgrade.
 
 ## Engine — `EmbeddedEngine`
 

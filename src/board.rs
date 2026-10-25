@@ -18,6 +18,9 @@ pub struct Position {
     pub fullmove: u16,
     pub hash: u64,
     pub pawn_hash: u64,
+    /// Zobrist hash of all non-pawn pieces (incl. king), per piece colour.
+    /// Key for the non-pawn correction history (SF/Stormphrax pattern).
+    pub nonpawn_hash: [u64; 2],
 }
 
 impl Position {
@@ -33,6 +36,7 @@ impl Position {
             fullmove: 1,
             hash: 0,
             pawn_hash: 0,
+            nonpawn_hash: [0; 2],
         }
     }
 
@@ -47,9 +51,12 @@ impl Position {
         self.pieces[pt.index()] |= bb;
         self.colors[color.index()] |= bb;
         self.mailbox[sq as usize] = make_piece(color, pt);
-        self.hash ^= zobrist::piece_key(color, pt, sq);
+        let key = zobrist::piece_key(color, pt, sq);
+        self.hash ^= key;
         if pt == PAWN {
-            self.pawn_hash ^= zobrist::piece_key(color, pt, sq);
+            self.pawn_hash ^= key;
+        } else {
+            self.nonpawn_hash[color.index()] ^= key;
         }
     }
 
@@ -62,9 +69,12 @@ impl Position {
         self.pieces[pt.index()] ^= bb;
         self.colors[color.index()] ^= bb;
         self.mailbox[sq as usize] = EMPTY;
-        self.hash ^= zobrist::piece_key(color, pt, sq);
+        let key = zobrist::piece_key(color, pt, sq);
+        self.hash ^= key;
         if pt == PAWN {
-            self.pawn_hash ^= zobrist::piece_key(color, pt, sq);
+            self.pawn_hash ^= key;
+        } else {
+            self.nonpawn_hash[color.index()] ^= key;
         }
     }
 
@@ -78,9 +88,12 @@ impl Position {
         self.colors[color.index()] ^= from_to;
         self.mailbox[to as usize] = piece;
         self.mailbox[from as usize] = EMPTY;
-        self.hash ^= zobrist::piece_key(color, pt, from) ^ zobrist::piece_key(color, pt, to);
+        let key = zobrist::piece_key(color, pt, from) ^ zobrist::piece_key(color, pt, to);
+        self.hash ^= key;
         if pt == PAWN {
-            self.pawn_hash ^= zobrist::piece_key(color, pt, from) ^ zobrist::piece_key(color, pt, to);
+            self.pawn_hash ^= key;
+        } else {
+            self.nonpawn_hash[color.index()] ^= key;
         }
     }
 
@@ -128,6 +141,7 @@ impl Position {
             halfmove_clock: self.halfmove_clock,
             hash: self.hash,
             pawn_hash: self.pawn_hash,
+            nonpawn_hash: self.nonpawn_hash,
         };
 
         // Remove old EP from hash (castling XOR deferred — most moves don't change rights)
@@ -292,6 +306,7 @@ impl Position {
         self.halfmove_clock = undo.halfmove_clock;
         self.hash = undo.hash;
         self.pawn_hash = undo.pawn_hash;
+        self.nonpawn_hash = undo.nonpawn_hash;
     }
 
     /// Raw placement without hash update (used in unmake, hash is restored from undo)
@@ -385,6 +400,38 @@ impl Position {
         }
 
         Ok(pos)
+    }
+
+    /// Baut eine Position DIREKT aus einem 32-Byte-Bulletformat-Record (occupancy +
+    /// gepackte Figuren + STM-Byte), OHNE den FEN-Umweg. Der FEN-Pfad verfaelscht fuer
+    /// unseren Korpus die Koenigsfelder (bulletformat-Parser ^56; Roundtrip ksq 1005 /
+    /// opp_ksq 1744 auf 2000 Records, nnue #259/#260). Fuer record-direkte NNUE-Referenz-
+    /// gegenproben rekonstruieren wir das Brett aus der absoluten Platzierung
+    /// (colour-0 = weiss, nnue #263) und nehmen die Seite aus dem STM-Bit (Byte 29).
+    /// Rochade/EP sind fuer NNUE-Features irrelevant und bleiben auf Default.
+    pub fn from_record(buf: &[u8; 32]) -> Self {
+        const PT: [PieceType; 6] = [PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING];
+        let occ = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let pcs = &buf[8..24];
+        let mut pos = Position::new();
+        let mut occ_iter = occ;
+        let mut idx = 0usize;
+        while occ_iter != 0 {
+            let sq = occ_iter.trailing_zeros() as u8;
+            occ_iter &= occ_iter - 1;
+            let nibble = if idx % 2 == 0 { pcs[idx / 2] & 0x0F } else { pcs[idx / 2] >> 4 };
+            let pt_idx = (nibble & 7) as usize;
+            if pt_idx < 6 {
+                let color = if (nibble >> 3) & 1 == 0 { WHITE } else { BLACK };
+                pos.put_piece(color, PT[pt_idx], sq);
+            }
+            idx += 1;
+        }
+        pos.side = if (buf[29] & 1) != 0 { BLACK } else { WHITE };
+        if pos.side == BLACK {
+            pos.hash ^= zobrist::side_key();
+        }
+        pos
     }
 
     pub fn to_fen(&self) -> String {
@@ -526,6 +573,7 @@ impl Clone for Position {
             fullmove: self.fullmove,
             hash: self.hash,
             pawn_hash: self.pawn_hash,
+            nonpawn_hash: self.nonpawn_hash,
         }
     }
 }

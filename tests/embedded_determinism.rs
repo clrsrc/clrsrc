@@ -17,7 +17,7 @@ use clrsrc::tt;
 use clrsrc::types;
 use clrsrc::{search_embedded, EmbeddedLimits};
 
-const NNUE: &str = "clrsrc_v32_seed_b.nnue";
+const NNUE: &str = "clrsrc_d1_stmcoh_u1.clru1"; // the embedded default net (stm-coherent CLRU1)
 const DEPTH: i32 = 10;
 
 const POSITIONS: &[&str] = &[
@@ -31,7 +31,7 @@ const POSITIONS: &[&str] = &[
 fn fresh_info(nnue_loaded: &mut bool) -> SearchInfo {
     let ttbl = tt::TTable::new_shared(64);
     let mut info = SearchInfo::new(ttbl);
-    *nnue_loaded = info.nnue.load(NNUE).is_ok();
+    *nnue_loaded = info.nnue.load_embedded().is_ok();
     info.silent = true;
     info
 }
